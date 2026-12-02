@@ -233,6 +233,13 @@ Read these before deploying this release; details are in the entries below.
   ws, cross-spawn, @hono/node-server) move to patched versions within
   their existing ranges; the verifier itself stays at 1.11.0. A new npm
   Dependabot entry covers `.github/actions/verify-attestation/verifier`.
+- **The server image's builder stage installs with `npm ci --ignore-scripts`**
+  (AGT-2880), so no dependency lifecycle script runs in the stage that
+  builds the hook bundles and root-run helpers.
+- **`server/README.md` no longer understates a listener compromise**
+  (AGT-2880). Write access to the membership DB lets an attacker pick the
+  role on a row it adds, so the role check does not limit it; the README
+  now says so and says what to do.
 - **Brownfield `--from-tarball` imports no longer keep the tarball's git
   config or hooks.** `setup-repo.sh` used to extract the uploaded bare clone
   in place, so a `core.hooksPath` in its config made git skip the stamp-verify

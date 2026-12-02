@@ -1111,9 +1111,14 @@ every platform variable stay out of its environment.
 | `sudo stamp-sign-approval` / `stamp-ensure-repo-key` | none; those rules are `git`'s only |
 
 What a listener compromise still gets: the webhook secret, read/write on
-the membership DB (it could add a user row and so gain SSH access as a
-`git`-shell user, gated by roles and the session gate like any member), and
-the ability to ask `stamp-workers` for a prompts refresh. It no longer gets
+the membership DB, and the ability to ask `stamp-workers` for a prompts
+refresh. DB write access means it can add or edit a user row, role
+included, so it can enroll its own key as an owner or admin and get SSH
+access as a `git`-shell user with that role's rights. The role check and
+the session gate still run on that session, but they read the row the
+attacker wrote, so they don't limit it. Treat a listener compromise as a
+membership-DB compromise: rotate the webhook secret and audit
+`stamp users list` for rows you didn't add. It no longer gets
 the GitHub token, the Anthropic key, the deploy keys, the repos, or the
 `git` user.
 
