@@ -220,6 +220,19 @@ Read these before deploying this release; details are in the entries below.
 
 ### Security
 
+- **`stamp init` now writes a `stamp-verify.yml` that uses the locked
+  verifier install** (AGT-2874). `VERIFY_ACTION_REF` moves from the v3.2.0
+  action, which ran an unlocked `npm install -g` with install scripts
+  enabled, to main commit `0121286`, whose action installs with
+  `npm ci --ignore-scripts` from the committed lockfile. No release tag
+  contains that commit yet; move the pin to the release commit when this
+  release is cut. Existing repos pick it up when they regenerate
+  `stamp-verify.yml` or bump its `uses:` SHA.
+- **The verifier lockfile is refreshed and watched by Dependabot**
+  (AGT-2880). Transitive dependencies with published advisories (hono,
+  ws, cross-spawn, @hono/node-server) move to patched versions within
+  their existing ranges; the verifier itself stays at 1.11.0. A new npm
+  Dependabot entry covers `.github/actions/verify-attestation/verifier`.
 - **Brownfield `--from-tarball` imports no longer keep the tarball's git
   config or hooks.** `setup-repo.sh` used to extract the uploaded bare clone
   in place, so a `core.hooksPath` in its config made git skip the stamp-verify
