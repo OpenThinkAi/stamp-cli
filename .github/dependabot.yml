@@ -26,6 +26,16 @@ updates:
       dev-deps:
         dependency-type: development
 
+  # The verify-attestation action installs its verifier with `npm ci` from
+  # this lockfile; it is the trust anchor for the attestation gate. Watch it
+  # so advisories against its pinned transitive dependencies open PRs
+  # (AGT-2880). Bumping @openthink/stamp here also means bumping the
+  # stamp-version default in action.yml (a test enforces the lockstep).
+  - package-ecosystem: npm
+    directory: /.github/actions/verify-attestation/verifier
+    schedule:
+      interval: weekly
+
   - package-ecosystem: docker
     directory: /server
     schedule:

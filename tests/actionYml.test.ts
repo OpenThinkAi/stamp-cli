@@ -216,6 +216,19 @@ describe(".github/actions/verify-attestation/action.yml", () => {
     assert.ok(gha?.directories?.includes("/.github/actions/verify-attestation"));
   });
 
+  it("has its verifier lockfile covered by Dependabot's npm ecosystem (AGT-2880)", () => {
+    const dep = parse(
+      readFileSync(path.resolve(import.meta.dirname, "..", ".github", "dependabot.yml"), "utf8"),
+    ) as { updates: Array<{ "package-ecosystem": string; directory?: string; directories?: string[] }> };
+    const covered = dep.updates.some(
+      (u) =>
+        u["package-ecosystem"] === "npm" &&
+        (u.directory === "/.github/actions/verify-attestation/verifier" ||
+          u.directories?.includes("/.github/actions/verify-attestation/verifier")),
+    );
+    assert.ok(covered, "no npm Dependabot entry for the verifier lockfile");
+  });
+
   it("installs the verifier with --ignore-scripts on every path, never globally", () => {
     const lines = codeLines(installStep()).filter((l) =>
       /^npm (ci|install|i)\b/.test(l),

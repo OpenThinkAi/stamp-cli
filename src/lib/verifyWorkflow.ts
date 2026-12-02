@@ -42,12 +42,16 @@ export const DEFAULT_ACTION_SOURCE = "OpenThinkAi/stamp-cli";
  * users at an Action that doesn't exist (or worse, that semantically
  * differs from the stamp version they have installed locally).
  */
-// SHA for the stamp/verify-attestation action as of the 3.2.0 release
-// (rich check output + collapsed setup-log groups; the action's
-// stamp-version input defaults to the 1.11.0 verifier, which accepts
-// the v2 envelopes local-key repos produce).
+// SHA for the stamp/verify-attestation action at main commit 0121286
+// (after v3.6.2; no release tag contains it yet). Its action.yml installs
+// the verifier with `npm ci --ignore-scripts` from the committed
+// verifier/package-lock.json (AGT-2235, AGT-2249, AGT-2270). The previous
+// v3.2.0 pin ran an unlocked `npm install -g` with install scripts
+// enabled (AGT-2874). The stamp-version input still defaults to the
+// 1.11.0 verifier, which accepts the v2 envelopes local-key repos produce.
+// Move this to the release commit when the next release is cut.
 export const VERIFY_ACTION_REF =
-  "795271bedebfb02354c8b17382f5c22916e1da30";
+  "0121286828a9942ecbe676f71e3b54898863a000";
 
 /** actions/checkout pinned to a full commit SHA (AGT-2270): a mutable
  *  `@v4` tag in a template copied into every downstream repo would let a
@@ -61,7 +65,7 @@ export const CHECKOUT_ACTION_VERSION = "v7.0.1";
  *  Surfaced in the rendered workflow's comment line so operators can
  *  cross-reference the SHA against release notes without resolving the
  *  SHA themselves. Update in lockstep with `VERIFY_ACTION_REF`. */
-export const VERIFY_ACTION_VERSION = "v3.2.0";
+export const VERIFY_ACTION_VERSION = "main after v3.6.2";
 
 /** Path of the PR-check workflow, relative to the repo root. Single
  *  source of truth shared by the writer, the presence check, and the
