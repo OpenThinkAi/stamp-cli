@@ -49,6 +49,8 @@ import {
   insertPatch,
   openServerDb,
   claimSeatTx,
+  listenerDbPathFor,
+  openListenerDb,
 } from "../src/lib/serverDb.ts";
 import {
   fanoutToSeatHolders,
@@ -126,7 +128,7 @@ before(() => {
   // Insert the patch row directly (bypasses pr-opened SSH verb and git/manifest check).
   // This is the correct approach for the sim: we're testing seat-protocol semantics,
   // not the pr-opened auth path (which has its own tests in serverPeerReviews.test.ts).
-  const db = openServerDb({ path: dbPath, skipChmod: true });
+  const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
   try {
     insertPatch(db, {
       patch_id: patchId,
@@ -168,7 +170,7 @@ after(() => {
 describe("AC5: seat protocol — claimSeatTx enforcement", () => {
   it("reviewer-b claims seat 1 → { ok: true, seat: 1 }", () => {
     const { dbPath, patchId, reviewerB } = harness;
-    const db = openServerDb({ path: dbPath, skipChmod: true });
+    const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
     try {
       const result = claimSeatTx(db, patchId, reviewerB.fp);
       assert.ok(result.ok, `claimSeatTx should succeed; got: ${JSON.stringify(result)}`);
@@ -182,7 +184,7 @@ describe("AC5: seat protocol — claimSeatTx enforcement", () => {
 
   it("reviewer-c claims seat 2 → { ok: true, seat: 2 }", () => {
     const { dbPath, patchId, reviewerC } = harness;
-    const db = openServerDb({ path: dbPath, skipChmod: true });
+    const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
     try {
       const result = claimSeatTx(db, patchId, reviewerC.fp);
       assert.ok(result.ok, `claimSeatTx should succeed; got: ${JSON.stringify(result)}`);
@@ -196,7 +198,7 @@ describe("AC5: seat protocol — claimSeatTx enforcement", () => {
 
   it("reviewer-b second claim → already_holds_other_seat (self-collision)", () => {
     const { dbPath, patchId, reviewerB } = harness;
-    const db = openServerDb({ path: dbPath, skipChmod: true });
+    const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
     try {
       const result = claimSeatTx(db, patchId, reviewerB.fp);
       assert.ok(!result.ok, "second claim by reviewer-b should fail");
@@ -214,7 +216,7 @@ describe("AC5: seat protocol — claimSeatTx enforcement", () => {
 
   it("author claim → author_cannot_claim_own_pr", () => {
     const { dbPath, patchId, author } = harness;
-    const db = openServerDb({ path: dbPath, skipChmod: true });
+    const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
     try {
       const result = claimSeatTx(db, patchId, author.fp);
       assert.ok(!result.ok, "author claim should fail");
@@ -233,7 +235,7 @@ describe("AC5: seat protocol — claimSeatTx enforcement", () => {
   it("third if_available claimant (reviewer-d) → seats_full", () => {
     const { dbPath, patchId, reviewerD } = harness;
     // B and C already hold seats (from prior tests in this suite).
-    const db = openServerDb({ path: dbPath, skipChmod: true });
+    const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
     try {
       const result = claimSeatTx(db, patchId, reviewerD.fp);
       assert.ok(!result.ok, "reviewer-d should fail with seats_full");

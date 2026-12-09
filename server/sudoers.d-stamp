@@ -31,3 +31,14 @@ git ALL=(root) NOPASSWD: /usr/local/sbin/stamp-ensure-repo-key *
 # (sudo default; no SETENV tag here) keeps the caller from steering the key
 # path. See src/lib/approvalSigning.ts.
 git ALL=(root) NOPASSWD: /usr/local/sbin/stamp-sign-approval ""
+
+# AGT-2878: the stamp-http listener cannot write users.db (roles + SSH keys,
+# the only source of SSH access). POST /invite/accept is redeemed by the
+# enrollment broker instead: the listener pipes the request JSON to it, as
+# the git user, with NO arguments (""). The broker is the input filter: it
+# refuses unknown fields, re-validates key and name, and takes the role
+# ONLY from the invite row (a request naming any other role is refused and
+# the invite left unconsumed), enforcing existence, expiry and single use in
+# one transaction. env_reset (no SETENV tag) pins its DB path to
+# /srv/git/.stamp-state/users.db. See src/lib/enrollment.ts.
+stamp-http ALL=(git) NOPASSWD: /usr/local/sbin/stamp-enroll ""

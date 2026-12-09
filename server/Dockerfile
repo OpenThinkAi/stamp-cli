@@ -74,11 +74,13 @@ FROM alpine:3.24@sha256:a2d49ea686c2adfe3c992e47dc3b5e7fa6e6b5055609400dc2acaeb2
 # tightly-scoped policy entries.
 #
 # stamp-http / stamp-db (AGT-2264): the internet-facing HTTP listener runs
-# as the system user stamp-http — no login shell, no home, no password, no
-# sudo rule, and NOT in the git group (which reads /etc/stamp/env and the
-# root:git key directory). It shares exactly one thing with git: the
-# stamp-db group, which owns the membership DB directory
-# (/srv/git/.stamp-state, root:stamp-db 3770) and users.db (0660).
+# as the system user stamp-http — no login shell, no home, no password, and
+# NOT in the git group (which reads /etc/stamp/env and the root:git key
+# directory). It shares exactly one thing with git: the stamp-db group,
+# through which it can READ users.db (git:stamp-db 0640) and read/write the
+# listener DB (/srv/git/.stamp-state/listener/listener.db, root:stamp-db
+# 0660) — AGT-2878. Its one sudo rule runs the enrollment broker
+# stamp-enroll as git with no arguments (server/sudoers.d-stamp).
 RUN apk add --no-cache git openssh-server openssh-client bash 'nodejs~24' netcat-openbsd tar sudo \
  && adduser -D -s /usr/bin/git-shell -h /home/git git \
  && sed -i 's/^git:!/git:*/' /etc/shadow \
@@ -176,7 +178,7 @@ RUN { \
 # runs in-process), so git-shell never sees it. With the line present, any
 # enrolled key — any role — opens an sftp session as the git user and can
 # write straight into the bare repos (refs/objects, skipping pre-receive and
-# the whole review gate) and into the membership DB (root:stamp-db 0660). Nothing
+# the whole review gate) and into the membership DB (git-owned). Nothing
 # in stamp's workflow uses sftp/scp-over-sftp; pushers only run git and the
 # git-shell-commands verbs. The prepend trick above can't disable a
 # subsystem (there is no "Subsystem none"), so we delete the lines instead —
@@ -247,6 +249,12 @@ COPY --from=builder /build/dist/server/bootstrap-review-key.cjs /usr/local/sbin/
 # verb: not symlinked into git-shell-commands, not on stamp-gate's
 # allowlist, so unreachable over SSH. root:root 0755 (set below).
 COPY --from=builder /build/dist/server/sign-approval.cjs /usr/local/sbin/stamp-sign-approval
+# Invite-redemption broker (AGT-2878). The stamp-http listener has no write
+# access to users.db; POST /invite/accept pipes the request to
+# `sudo -n -u git /usr/local/sbin/stamp-enroll` (one no-argument sudoers
+# rule), which validates the invite and takes the role from it alone. A
+# helper, NOT a verb: unreachable over SSH. root:root 0755 (set below).
+COPY --from=builder /build/dist/server/enroll.cjs /usr/local/sbin/stamp-enroll
 # Boot-time prompts-cache populator (AGT-375). Invoked by entrypoint.sh
 # as root after stamp-bootstrap-review-key. No-ops when
 # STAMP_PROMPTS_REPO_URL is unset (Phase A bundled-prompts path); when
@@ -396,6 +404,8 @@ RUN chmod +x /etc/stamp/pre-receive.cjs \
              /entrypoint.sh \
  && chown root:root /usr/local/sbin/stamp-sign-approval \
  && chmod 0755     /usr/local/sbin/stamp-sign-approval \
+ && chown root:root /usr/local/sbin/stamp-enroll \
+ && chmod 0755     /usr/local/sbin/stamp-enroll \
  && chown root:root /usr/local/sbin/stamp-authorized-keys \
  && chmod 0755     /usr/local/sbin/stamp-authorized-keys \
  && chown root:root /usr/local/sbin/stamp-break-glass \

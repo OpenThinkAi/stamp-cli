@@ -40,8 +40,9 @@ Include:
 - The hook bundle (`dist/hooks/pre-receive.cjs`, `dist/hooks/post-receive.cjs`).
 - The reference server image (`server/Dockerfile`, `server/entrypoint.sh`,
   `server/setup-repo.sh`, `server/lib/`), including the SSH session gate
-  (`stamp-gate`), the SSH verbs, the HTTP listener and the root helpers
-  (`stamp-sign-approval`, `stamp-ensure-repo-key`, `stamp-break-glass`).
+  (`stamp-gate`), the SSH verbs, the HTTP listener, the root helpers
+  (`stamp-sign-approval`, `stamp-ensure-repo-key`, `stamp-break-glass`) and
+  the enrollment broker (`stamp-enroll`).
 - The `verify-attestation` GitHub Action
   (`.github/actions/verify-attestation/`) and the `stamp-verify.yml`
   workflow `stamp init` generates.
@@ -119,6 +120,32 @@ key, author-agent, author-agent with key compromise, operator-as-
 attacker), walks each path, and ties defenses to file/line citations
 where applicable. Useful as the reference for "does stamp's posture
 match my threat expectations?" without reading the full DESIGN.md.
+
+## Server privilege boundaries
+
+The reference server keeps its one internet-facing process, the
+`stamp-http` listener on port 8080, away from everything that grants
+access:
+
+- **Membership DB is read-only to the listener** (since AGT-2878).
+  `users.db` (roles and SSH keys, sshd's only source of authorization) is
+  `git:stamp-db 0640` in a directory the listener can't create files in.
+  The listener's writable state (peer-review board, its own rate limits)
+  is a separate `listener.db` holding nothing that grants access.
+- **Invites are redeemed by a broker, not the listener.** `/invite/accept`
+  is passed to `stamp-enroll`, which runs as `git` through one no-argument
+  sudoers rule. It takes the role only from the invite row and enforces
+  expiry and single use. A request naming any other role (owner included)
+  is refused and the invite left unused. Tokens are stored as SHA-256
+  hashes.
+- **Residual risk:** a compromised listener can still enroll whatever an
+  invite redeemed through it grants, by swapping in its own key for that
+  invitee's, and can read the membership DB and the cached review
+  verdicts. Report any path from the listener to a `users.db` write, or
+  to a role above what an invite grants, as a vulnerability.
+
+See `server/README.md`, "What the HTTP listener can reach", for the full
+table.
 
 ## Known trade-offs
 

@@ -30,7 +30,12 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it, beforeEach, afterEach } from "node:test";
 
-import { insertUser, openServerDb } from "../src/lib/serverDb.ts";
+import {
+  insertUser,
+  openServerDb,
+  listenerDbPathFor,
+  openListenerDb,
+} from "../src/lib/serverDb.ts";
 
 import {
   clearListenerRegistry,
@@ -642,7 +647,7 @@ describe("AGT-431 AC 10: pr_url column — additive migration + boot-safe", () =
 
   it("insertPatch persists pr_url and findPatch returns it", () => {
     const dbPath = tmpDir + "/test.db";
-    const db = openServerDb({ path: dbPath, skipChmod: true });
+    const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
     try {
       insertPatch(db, {
         patch_id: "p".repeat(40),
@@ -663,7 +668,7 @@ describe("AGT-431 AC 10: pr_url column — additive migration + boot-safe", () =
 
   it("findPatch returns pr_url: null for rows with no pr_url (pre-AGT-431 rows)", () => {
     const dbPath = tmpDir + "/test2.db";
-    const db = openServerDb({ path: dbPath, skipChmod: true });
+    const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
     try {
       // Insert without pr_url (defaults to null).
       insertPatch(db, {
@@ -874,7 +879,7 @@ describe("AGT-2270: stamp-pr-opened patch_id handling", () => {
   it("a patch_id another member registered is refused cleanly (exit 4, no stack)", () => {
     const h = setupHarness("member", callerKey.publicKeyPem);
     try {
-      const db = openServerDb({ path: h.dbPath, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(h.dbPath) });
       try {
         insertPatch(db, {
           patch_id: "f".repeat(40),

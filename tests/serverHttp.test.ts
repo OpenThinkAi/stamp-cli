@@ -16,7 +16,8 @@
 import { strict as assert } from "node:assert";
 import { createHash, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { request } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
+import type { DatabaseSync } from "node:sqlite";
 import type { Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -28,6 +29,8 @@ import {
   findUserByShortName,
   insertPatch,
   insertUser,
+  listenerDbPathFor,
+  openListenerDb,
   openServerDb,
   retireShortName,
 } from "../src/lib/serverDb.ts";
@@ -547,6 +550,33 @@ interface TestKeypair {
   fingerprint: string; // sha256:<hex> SPKI fingerprint
 }
 
+/** users.db files the current peer harness has closed to this process. */
+const readOnlyUsersDbs = new Set<string>();
+
+function setUsersDbWritable(dbPath: string, writable: boolean): void {
+  if (writable) {
+    chmodSync(path.dirname(dbPath), 0o755);
+    chmodSync(dbPath, 0o644);
+  } else {
+    chmodSync(dbPath, 0o444);
+    chmodSync(path.dirname(dbPath), 0o555);
+  }
+}
+
+/** Open users.db for a test-side write (seeding), standing in for the git
+ *  user: lifts the write bits only until close(). */
+function openUsersDbRw(dbPath: string): DatabaseSync {
+  const ro = readOnlyUsersDbs.has(dbPath);
+  if (ro) setUsersDbWritable(dbPath, true);
+  const db = openServerDb({ path: dbPath, skipChmod: true });
+  const close = db.close.bind(db);
+  db.close = () => {
+    close();
+    if (ro) setUsersDbWritable(dbPath, false);
+  };
+  return db;
+}
+
 function genTestKeypair(): TestKeypair {
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }) as string;
@@ -590,7 +620,7 @@ async function startPeer(): Promise<PeerHarness> {
   const dbPath = path.join(dir, "users.db");
 
   // Seed an admin user so we can insert patches etc.
-  const db = openServerDb({ path: dbPath, skipChmod: true });
+  const db = openUsersDbRw(dbPath);
   try {
     insertUser(db, {
       short_name: "admin",
@@ -602,6 +632,14 @@ async function startPeer(): Promise<PeerHarness> {
   } finally {
     db.close();
   }
+
+  // AGT-2878: the listener must not need write access to users.db. Close
+  // the file and its directory to this process for the whole test; seeding
+  // goes through openUsersDbRw, which lifts the bits only while it writes.
+  // listener.db is created first, while the directory is still writable.
+  openListenerDb({ path: listenerDbPathFor(dbPath) }).close();
+  readOnlyUsersDbs.add(dbPath);
+  setUsersDbWritable(dbPath, false);
 
   process.env["STAMP_SERVER_DB_PATH"] = dbPath;
   process.env["STAMP_PEER_REVIEWS_ENABLED"] = "1";
@@ -619,6 +657,8 @@ async function startPeer(): Promise<PeerHarness> {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       delete process.env["STAMP_SERVER_DB_PATH"];
       delete process.env["STAMP_PEER_REVIEWS_ENABLED"];
+      readOnlyUsersDbs.delete(dbPath);
+      setUsersDbWritable(dbPath, true);
       rmSync(dir, { recursive: true, force: true });
     },
   };
@@ -636,7 +676,7 @@ function seedPeerUser(
   shortName: string,
   grants: string[] = ["acme/*"],
 ): number {
-  const db = openServerDb({ path: dbPath, skipChmod: true });
+  const db = openUsersDbRw(dbPath);
   try {
     const id = insertUser(db, {
       short_name: shortName,
@@ -661,7 +701,7 @@ function seedPatch(
   patchId: string,
   requestedByFp: string,
 ): void {
-  const db = openServerDb({ path: dbPath, skipChmod: true });
+  const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
   try {
     insertPatch(db, {
       patch_id: patchId,
@@ -694,7 +734,7 @@ describe("POST /peer/claim-seat: auth + success path (AGT-453)", () => {
     const dbPath = path.join(dir, "users.db");
     process.env["STAMP_SERVER_DB_PATH"] = dbPath;
     delete process.env["STAMP_PEER_REVIEWS_ENABLED"];
-    const db = openServerDb({ path: dbPath, skipChmod: true });
+    const db = openUsersDbRw(dbPath);
     db.close();
     const server = startServer(0);
     await new Promise<void>((resolve) => server.once("listening", () => resolve()));
@@ -949,7 +989,7 @@ describe("AGT-453 regression: ssh-fp ≠ stamp-fp identity — HTTP heartbeat us
     // ssh_fp intentionally different.
     const differentSshFp = "SHA256:totally-different-ssh-key-fingerprint";
 
-    const db = openServerDb({ path: h.dbPath, skipChmod: true });
+    const db = openUsersDbRw(h.dbPath);
     try {
       insertUser(db, {
         short_name: "diverged-user",
@@ -1062,7 +1102,7 @@ function signedPeerBody(
 }
 
 function readSeats(dbPath: string, patchId: string): { s1: string | null; s2: string | null } {
-  const db = openServerDb({ path: dbPath, skipChmod: true });
+  const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
   try {
     const row = db
       .prepare(`SELECT seat_1_holder AS s1, seat_2_holder AS s2 FROM peer_review_patches WHERE patch_id = ?`)
@@ -1074,7 +1114,7 @@ function readSeats(dbPath: string, patchId: string): { s1: string | null; s2: st
 }
 
 function countEvents(dbPath: string, patchId: string, eventType: string): number {
-  const db = openServerDb({ path: dbPath, skipChmod: true });
+  const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
   try {
     const row = db
       .prepare(`SELECT COUNT(*) AS n FROM peer_review_events WHERE patch_id = ? AND event_type = ?`)
@@ -1251,7 +1291,7 @@ describe("AGT-2253: claim-seat requires repo access (mayReceiveRepoEvents)", () 
     const adminKp = genTestKeypair();
     const patchId = "8".repeat(40);
     seedPeerUser(h.dbPath, authorKp, "author2253h");
-    const db = openServerDb({ path: h.dbPath, skipChmod: true });
+    const db = openUsersDbRw(h.dbPath);
     try {
       insertUser(db, {
         short_name: "admin2253h",

@@ -32,6 +32,8 @@ import {
   maxPeerReviewEventId,
   openServerDb,
   type Role,
+  listenerDbPathFor,
+  openListenerDb,
 } from "../src/lib/serverDb.ts";
 import { addRepoGrant, removeRepoGrant } from "../src/lib/repoAccess.ts";
 
@@ -92,7 +94,7 @@ function seedPatchAndEvent(
     payload?: object;
   },
 ): number {
-  const db = openServerDb({ path: dbPath, skipChmod: true });
+  const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
   try {
     // Insert parent patch (ignore dup patch_id — subsequent calls for same patch).
     try {
@@ -181,7 +183,7 @@ describe("findPeerReviewEventsAfter / maxPeerReviewEventId (serverDb)", () => {
   it("maxPeerReviewEventId returns 0 on empty table", () => {
     const { dbPath, cleanup } = tmpDb();
     try {
-      const db = openServerDb({ path: dbPath, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
       try {
         assert.equal(maxPeerReviewEventId(db), 0);
       } finally {
@@ -197,7 +199,7 @@ describe("findPeerReviewEventsAfter / maxPeerReviewEventId (serverDb)", () => {
     try {
       const id1 = seedPatchAndEvent(dbPath, { patchId: "p1", repo: "org/repo1" });
       const id2 = seedPatchAndEvent(dbPath, { patchId: "p2", repo: "org/repo2" });
-      const db = openServerDb({ path: dbPath, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
       try {
         const max = maxPeerReviewEventId(db);
         assert.ok(max >= id2, `max (${max}) should be >= id of last insert (${id2})`);
@@ -216,7 +218,7 @@ describe("findPeerReviewEventsAfter / maxPeerReviewEventId (serverDb)", () => {
       const id1 = seedPatchAndEvent(dbPath, { patchId: "p1", repo: "acme/widget" });
       const id2 = seedPatchAndEvent(dbPath, { patchId: "p1", repo: "acme/widget", eventType: "re-review-requested" });
 
-      const db = openServerDb({ path: dbPath, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
       try {
         const after0 = findPeerReviewEventsAfter(db, 0);
         assert.ok(after0.length >= 2, "should return both rows when afterId=0");
@@ -241,7 +243,7 @@ describe("findPeerReviewEventsAfter / maxPeerReviewEventId (serverDb)", () => {
     const { dbPath, cleanup } = tmpDb();
     try {
       seedPatchAndEvent(dbPath, { patchId: "p-repo", repo: "myorg/myrepo" });
-      const db = openServerDb({ path: dbPath, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
       try {
         const rows = findPeerReviewEventsAfter(db, 0);
         assert.ok(rows.length > 0, "should have at least one row");
@@ -261,7 +263,7 @@ describe("findPeerReviewEventsAfter / maxPeerReviewEventId (serverDb)", () => {
       for (let i = 0; i < 5; i++) {
         seedPatchAndEvent(dbPath, { patchId: "p-limit", repo: "acme/big" });
       }
-      const db = openServerDb({ path: dbPath, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
       try {
         const rows = findPeerReviewEventsAfter(db, 0, 3);
         assert.equal(rows.length, 3, "LIMIT=3 must return at most 3 rows");
@@ -279,7 +281,7 @@ describe("findPeerReviewEventsAfter / maxPeerReviewEventId (serverDb)", () => {
       seedPatchAndEvent(dbPath, { patchId: "p-ord", repo: "org/x" });
       seedPatchAndEvent(dbPath, { patchId: "p-ord", repo: "org/x" });
       seedPatchAndEvent(dbPath, { patchId: "p-ord", repo: "org/x" });
-      const db = openServerDb({ path: dbPath, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(dbPath) });
       try {
         const rows = findPeerReviewEventsAfter(db, 0);
         const ids = rows.map((r) => r.id);

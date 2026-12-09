@@ -56,6 +56,10 @@ export default defineConfig([
       // a canonical approval to it via one sudoers rule and gets the
       // signature back; the review key stays root:root 0600. NOT a verb.
       "server/sign-approval": "src/server/sign-approval.ts",
+      // Invite-redemption broker (AGT-2878): the stamp-http listener pipes
+      // an /invite/accept request to it as the git user via one sudoers
+      // rule; the only writer of invite-created users.db rows. NOT a verb.
+      "server/enroll": "src/server/enroll.ts",
       // Boot-time prompts-cache populator. Invoked by entrypoint.sh as
       // root, after stamp-bootstrap-review-key and before the HTTP
       // server / sshd launch. No-op when STAMP_PROMPTS_REPO_URL is

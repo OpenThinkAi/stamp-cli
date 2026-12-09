@@ -140,6 +140,7 @@ describe("listener / worker allowlists (AGT-2264)", () => {
     ]) {
       assert.ok(!http.includes(forbidden), `listener allowlist must not include ${forbidden}`);
     }
+    assert.ok(!http.includes("STAMP_ENROLL_ARGV"), "listener allowlist must not include STAMP_ENROLL_ARGV");
     const secretish = http.filter((n) => /SECRET|TOKEN|KEY|PASS/.test(n));
     assert.deepEqual(secretish, ["STAMP_PROMPTS_WEBHOOK_SECRET"]);
   });
@@ -162,9 +163,13 @@ describe("listener / worker allowlists (AGT-2264)", () => {
       "src/lib/serverDb.ts",
       "src/lib/invites.ts",
       "src/lib/repoAccess.ts",
+      "src/lib/enrollment.ts",
     ];
     // Read only by SSH verbs (serverDb rate caps), never by these processes.
-    const sshVerbOnly = new Set(["MAX_REVIEWS_PER_HOUR", "MAX_INVITES_PER_HOUR"]);
+    // STAMP_ENROLL_ARGV (AGT-2878) is a test seam that replaces the sudo
+    // broker argv; it must stay OUT of the listener's allowlist so the image
+    // always runs `sudo -n -u git /usr/local/sbin/stamp-enroll`.
+    const sshVerbOnly = new Set(["MAX_REVIEWS_PER_HOUR", "MAX_INVITES_PER_HOUR", "STAMP_ENROLL_ARGV"]);
     const read = new Set<string>();
     for (const f of files) {
       const src = readFileSync(path.join(ROOT, f), "utf8");

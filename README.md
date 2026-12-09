@@ -1268,7 +1268,8 @@ gets a 403 and exits 1. Skip reasons and fixes are in
 **Where peer-review data is kept.** `stamp pr open` sends the PR's title,
 body, changed paths and URL to the stamp-server, which relays the title,
 paths and URL (not the body) to listeners allowed to see that repo. The
-server stores the broadcast in `users.db` only until it is delivered: an
+server stores the broadcast in its listener database (`listener.db`, next to
+`users.db`) only until it is delivered: an
 hour after broadcast the title, body and paths are dropped from the row, and
 events, patches and cached server-side verdict prose are deleted after 30
 days (`STAMP_PEER_EVENT_RETENTION_DAYS`,

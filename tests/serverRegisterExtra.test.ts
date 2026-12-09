@@ -25,7 +25,7 @@ import {
 import { describe, it, before, after } from "node:test";
 
 import {
-  openServerDb,
+  openListenerDb,
   insertPatch,
   findPatch,
   appendEvent,
@@ -136,7 +136,7 @@ let harness: Harness;
 
 before(() => {
   const tmpDir = mkdtempSync(join(os.tmpdir(), "stamp-server-register-extra-test-"));
-  const db = openServerDb({ path: join(tmpDir, "stamp.db") });
+  const db = openListenerDb({ path: join(tmpDir, "listener.db") });
 
   const author = genKeypair();
   const reviewer = genKeypair();

@@ -43,6 +43,8 @@ import {
   suggestUniqueShortName,
   touchHeartbeat,
   upsertUserByFingerprint,
+  listenerDbPathFor,
+  openListenerDb,
 } from "../src/lib/serverDb.ts";
 
 function tmpDbPath(): { path: string; cleanup: () => void } {
@@ -101,7 +103,7 @@ describe("openServerDb", () => {
     }
   });
 
-  it("sets parent dir to 0o3770 — setgid+sticky+0o770 (0o750 silently demotes writes)", () => {
+  it("sets parent dir to 0o3771 — setgid+sticky+0o770+other-x (0o750 silently demotes writes)", () => {
     // Pinned regression: phase 1 set the dir to 0o750. The git user
     // (HTTP server, mint-invite, users-cli) couldn't create sqlite's
     // -journal sidecar in that dir, so every UPDATE threw "attempt to
@@ -117,15 +119,21 @@ describe("openServerDb", () => {
     // bit (AGT-2264) makes sidecar files inherit the shared stamp-db
     // group, so a journal written by the git user stays usable by the
     // stamp-http listener and vice versa.
+    //
+    // AGT-2878: other-x only (0o3771). The dir is root:git on the server;
+    // the stamp-http listener traverses it to READ users.db but can create
+    // nothing in it (no planted hot journal). users.db itself is 0o640:
+    // git (owner) writes, the listener's group reads.
     const t = tmpDbPath();
     try {
       openServerDb({ path: t.path }).close();
       const dirMode = statSync(path.dirname(t.path)).mode & 0o7777;
       assert.equal(
         dirMode,
-        0o3770,
-        `parent dir should be 0o3770 (setgid + sticky + 0o770) to allow sqlite -journal creation while protecting root-owned files, got 0o${dirMode.toString(8)}`,
+        0o3771,
+        `parent dir should be 0o3771 (setgid + sticky + 0o770 + other x) to allow sqlite -journal creation while protecting root-owned files, got 0o${dirMode.toString(8)}`,
       );
+      assert.equal(statSync(t.path).mode & 0o777, 0o640);
     } finally {
       t.cleanup();
     }
@@ -563,7 +571,7 @@ describe("peer_review schema (AGT-427)", () => {
     const t = tmpDbPath();
     try {
       // First open: creates schema.
-      const db1 = openServerDb({ path: t.path, skipChmod: true });
+      const db1 = openListenerDb({ path: listenerDbPathFor(t.path) });
       // Verify tables exist via PRAGMA.
       const tables1 = db1
         .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
@@ -596,7 +604,7 @@ describe("peer_review schema (AGT-427)", () => {
       db1.close();
 
       // Second open: schema is idempotent — no error, tables still present.
-      const db2 = openServerDb({ path: t.path, skipChmod: true });
+      const db2 = openListenerDb({ path: listenerDbPathFor(t.path) });
       const tables2 = db2
         .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
         .all() as { name: string }[];
@@ -620,7 +628,7 @@ describe("insertPatch / findPatch / appendEvent (AGT-427)", () => {
   it("round-trips a patch row", () => {
     const t = tmpDbPath();
     try {
-      const db = openServerDb({ path: t.path, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(t.path) });
       insertPatch(db, {
         patch_id: "patch-001",
         requested_by_fp: "SHA256:author",
@@ -644,7 +652,7 @@ describe("insertPatch / findPatch / appendEvent (AGT-427)", () => {
   it("appendEvent inserts a row retrievable via select", () => {
     const t = tmpDbPath();
     try {
-      const db = openServerDb({ path: t.path, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(t.path) });
       insertPatch(db, {
         patch_id: "p-evt",
         requested_by_fp: "SHA256:a",
@@ -670,7 +678,7 @@ describe("insertPatch / findPatch / appendEvent (AGT-427)", () => {
   it("findPatch returns null for unknown patch_id", () => {
     const t = tmpDbPath();
     try {
-      const db = openServerDb({ path: t.path, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(t.path) });
       assert.equal(findPatch(db, "does-not-exist"), null);
       db.close();
     } finally {
@@ -683,7 +691,7 @@ describe("claimSeatTx (AGT-427)", () => {
   it("first claimant gets seat 1, second gets seat 2", () => {
     const t = tmpDbPath();
     try {
-      const db = openServerDb({ path: t.path, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(t.path) });
       insertPatch(db, {
         patch_id: "p-claim",
         requested_by_fp: "SHA256:author",
@@ -709,7 +717,7 @@ describe("claimSeatTx (AGT-427)", () => {
   it("rejects when both seats are taken (seats_full)", () => {
     const t = tmpDbPath();
     try {
-      const db = openServerDb({ path: t.path, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(t.path) });
       insertPatch(db, {
         patch_id: "p-full",
         requested_by_fp: "SHA256:author",
@@ -730,7 +738,7 @@ describe("claimSeatTx (AGT-427)", () => {
   it("rejects the original author (author_cannot_claim_own_pr)", () => {
     const t = tmpDbPath();
     try {
-      const db = openServerDb({ path: t.path, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(t.path) });
       insertPatch(db, {
         patch_id: "p-author",
         requested_by_fp: "SHA256:author",
@@ -749,7 +757,7 @@ describe("claimSeatTx (AGT-427)", () => {
   it("rejects a reviewer who already holds the other seat (already_holds_other_seat)", () => {
     const t = tmpDbPath();
     try {
-      const db = openServerDb({ path: t.path, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(t.path) });
       insertPatch(db, {
         patch_id: "p-self",
         requested_by_fp: "SHA256:author",
@@ -769,7 +777,7 @@ describe("claimSeatTx (AGT-427)", () => {
   it("returns patch_not_found for unknown patch", () => {
     const t = tmpDbPath();
     try {
-      const db = openServerDb({ path: t.path, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(t.path) });
       const r = claimSeatTx(db, "no-such-patch", "SHA256:reviewer");
       assert.deepStrictEqual(r, { ok: false, error: "patch_not_found" });
       db.close();
@@ -783,7 +791,7 @@ describe("releaseSeat (AGT-427)", () => {
   it("clears a held seat and returns true", () => {
     const t = tmpDbPath();
     try {
-      const db = openServerDb({ path: t.path, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(t.path) });
       insertPatch(db, {
         patch_id: "p-rel",
         requested_by_fp: "SHA256:author",
@@ -805,7 +813,7 @@ describe("releaseSeat (AGT-427)", () => {
   it("returns false when the claimant holds no seat", () => {
     const t = tmpDbPath();
     try {
-      const db = openServerDb({ path: t.path, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(t.path) });
       insertPatch(db, {
         patch_id: "p-rel2",
         requested_by_fp: "SHA256:author",
@@ -826,7 +834,7 @@ describe("touchHeartbeat (AGT-427)", () => {
   it("refreshes the timestamp and returns the seat number", () => {
     const t = tmpDbPath();
     try {
-      const db = openServerDb({ path: t.path, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(t.path) });
       insertPatch(db, {
         patch_id: "p-hb",
         requested_by_fp: "SHA256:author",
@@ -852,7 +860,7 @@ describe("touchHeartbeat (AGT-427)", () => {
   it("returns null when the claimant holds no seat (404 case)", () => {
     const t = tmpDbPath();
     try {
-      const db = openServerDb({ path: t.path, skipChmod: true });
+      const db = openListenerDb({ path: listenerDbPathFor(t.path) });
       insertPatch(db, {
         patch_id: "p-hb2",
         requested_by_fp: "SHA256:author",
