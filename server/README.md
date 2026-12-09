@@ -1129,10 +1129,11 @@ key to `stamp-enroll` (`sudo -n -u git /usr/local/sbin/stamp-enroll`, one
 no-argument sudoers rule). The broker runs as `git`, refuses unknown
 fields, re-validates every field, and in one transaction checks that the
 invite exists, hasn't expired and hasn't been used. It takes the new
-user's role and inviter from the invite row only. A request that names a
-role (`role` is the one optional extra field) must name exactly the
-invite's role, or it is refused with `invite_role_mismatch` and the invite
-stays unused. No invite grants `owner`. Invite tokens are stored as
+user's role and inviter from the invite row only. At the public endpoint a client-sent `role` is
+dropped (the invite's role applies). A request that reaches the broker
+naming a role (`role` is its one optional extra field) must name exactly
+the invite's role, or it is refused with `invite_role_mismatch` and the
+invite stays unused. No invite grants `owner`. Invite tokens are stored as
 `sha256:` hashes, so reading `users.db` gives no token that can be redeemed.
 The client experience is unchanged: same request, same responses.
 

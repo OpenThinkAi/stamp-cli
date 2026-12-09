@@ -41,6 +41,7 @@
  */
 
 import { verbCrashLine } from "./verbCrash.js";
+import type { DatabaseSync } from "node:sqlite";
 import {
   appendEvent,
   checkAndConsumeToken,
@@ -185,7 +186,7 @@ async function main(): Promise<void> {
   }
 
   const db = openServerDb({ skipChmod: true });
-  let ldb: ReturnType<typeof openListenerDb> | null = null;
+  let ldb: DatabaseSync | null = null;
   try {
     const callerRow = findUserBySshFingerprint(db, caller.fingerprint);
     if (!callerRow) {

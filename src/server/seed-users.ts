@@ -43,6 +43,7 @@ import {
   ENV_SEED_MARKER,
   findUserBySshFingerprint,
   getServerMeta,
+  legacyListenerTables,
   migrateListenerTables,
   openListenerDb,
   openServerDb,
@@ -96,25 +97,27 @@ function reportDropped(db: DatabaseSync, pubkeys: SshPubkey[]): void {
  * service starts) whether or not AUTHORIZED_KEYS is set:
  *   - creates users.db (and its schema) if missing — the listener can no
  *     longer create it, it only reads it;
- *   - creates listener.db (and its schema);
- *   - moves the peer-review tables out of users.db into listener.db;
+ *   - moves the peer-review tables out of users.db into listener.db. Only
+ *     then does this root process open listener.db, a file the listener
+ *     can write: once migrated, root never parses it again (the entrypoint
+ *     creates it empty and the listener creates its tables);
  *   - rewrites any plaintext invite token to its sha256 form.
  * All idempotent. The two DBs are separate connections, never ATTACHed.
  */
 function prepareStateDbs(): void {
   const db = openServerDb();
   try {
-    const ldb = openListenerDb();
-    try {
-      const m = migrateListenerTables(db, ldb);
-      if (m.dropped.length > 0) {
+    if (legacyListenerTables(db).length > 0) {
+      const ldb = openListenerDb();
+      try {
+        const m = migrateListenerTables(db, ldb);
         const counts = Object.entries(m.copied).map(([t, n]) => `${t}=${n}`).join(", ");
         console.log(
           `stamp-seed-users: moved ${m.dropped.join(", ")} from users.db to listener.db (${counts} row(s)) (AGT-2878)`,
         );
+      } finally {
+        ldb.close();
       }
-    } finally {
-      ldb.close();
     }
     const hashed = hashLegacyInviteTokens(db);
     if (hashed > 0) {

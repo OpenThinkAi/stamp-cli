@@ -24,9 +24,15 @@ if (code === 0) {
   const dbPath = resolveServerDbPath();
   const gitUid = idFromDb("/etc/passwd", "git");
   const stampDbGid = idFromDb("/etc/group", "stamp-db");
-  if (existsSync(dbPath) && gitUid !== null && stampDbGid !== null) {
-    chownSync(dbPath, gitUid, stampDbGid);
-    chmodSync(dbPath, 0o640);
+  if (existsSync(dbPath)) {
+    if (gitUid !== null && stampDbGid !== null) {
+      chownSync(dbPath, gitUid, stampDbGid);
+      chmodSync(dbPath, 0o640);
+    } else {
+      process.stderr.write(
+        "stamp-break-glass: warning: no git user or stamp-db group here; users.db was NOT re-pinned to git:stamp-db 0640\n",
+      );
+    }
   }
 }
 process.exit(code);

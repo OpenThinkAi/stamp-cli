@@ -145,7 +145,7 @@ export function parseEnrollRequest(
   }
   const obj = parsed as Record<string, unknown>;
   for (const k of Object.keys(obj)) {
-    if (!REQUEST_KEYS.has(k)) return refuse(400, "request_unknown_field");
+    if (!REQUEST_KEYS.has(k)) return refuse(400, `request_unknown_field: ${k.slice(0, 64)}`);
   }
   let expectRole: InviteRole | undefined;
   if (obj["role"] !== undefined) {

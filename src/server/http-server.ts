@@ -1182,9 +1182,14 @@ function runServerRetentionSweepTick(): void {
     // stamp-workers (git): verdicts in users.db, peer tables in listener.db
     // (AGT-2878). Two connections, never ATTACHed together.
     const db = openServerDb({ skipChmod: true });
-    let ldb: DatabaseSync | null = null;
+    let ldb: DatabaseSync;
     try {
       ldb = openListenerDb();
+    } catch (err) {
+      db.close();
+      throw err;
+    }
+    try {
       const r = sweepServerRetention(db, ldb, policy);
       if (r.eventsScrubbed + r.eventsDeleted + r.patchesDeleted + r.verdictsDeleted > 0) {
         logLine(
@@ -1194,7 +1199,7 @@ function runServerRetentionSweepTick(): void {
         );
       }
     } finally {
-      ldb?.close();
+      ldb.close();
       db.close();
     }
   } catch (err) {
@@ -1390,7 +1395,7 @@ function runPeerEventsPollTick(): void {
   peerEventsPollState.inflight = true;
   peerEventsPollState.tickCount += 1;
   try {
-    const ldb = openListenerDb();
+    const ldb = openListenerDb({ readOnly: true });
     let db: DatabaseSync | null = null;
     try {
       const rows = findPeerReviewEventsAfter(ldb, peerEventsPollState.cursor);
@@ -1487,7 +1492,7 @@ export function startPeerEventsPollWorker(): void {
 
   // Initialize cursor: don't replay history.
   try {
-    const db = openListenerDb();
+    const db = openListenerDb({ readOnly: true });
     try {
       peerEventsPollState.cursor = maxPeerReviewEventId(db);
     } finally {
@@ -2098,6 +2103,26 @@ function bindPayloadIdentity(
 }
 
 /**
+ * AGT-2878: the two DB handles every peer POST handler needs — users.db
+ * READ-ONLY (the listener has no write access to it) and listener.db, where
+ * the seat/event/rate-limit writes go. Both are closed when `fn` settles.
+ * Peer HTTP activity therefore no longer refreshes users.last_seen_at.
+ */
+async function withPeerDbs(fn: (udb: DatabaseSync, db: DatabaseSync) => Promise<void>): Promise<void> {
+  const udb = openServerDb({ readOnly: true });
+  try {
+    const db = openListenerDb();
+    try {
+      await fn(udb, db);
+    } finally {
+      db.close();
+    }
+  } finally {
+    udb.close();
+  }
+}
+
+/**
  * AGT-2253: may the authenticated caller act on (claim a seat on / register
  * as an extra for) this patch? Mirrors the SSE delivery gate (AGT-2256):
  * the caller must be allowed to receive the patch repo's events
@@ -2219,18 +2244,7 @@ async function handlePeerClaimSeat(req: IncomingMessage, res: ServerResponse): P
     return;
   }
 
-  // AGT-2878: users.db read-only (the listener has no write access to
-  // it); the seat/event/rate-limit writes go to listener.db. Peer HTTP
-  // activity therefore no longer refreshes users.last_seen_at.
-  const udb = openServerDb({ readOnly: true });
-  let db: DatabaseSync;
-  try {
-    db = openListenerDb();
-  } catch (err) {
-    udb.close();
-    throw err;
-  }
-  try {
+  await withPeerDbs(async (udb, db) => {
     const userRow = findUserByStampPubkey(udb, auth.pubkeyPem);
 
     // AGT-2253: the caller must be allowed to see the patch repo's events.
@@ -2277,10 +2291,7 @@ async function handlePeerClaimSeat(req: IncomingMessage, res: ServerResponse): P
 
     logLine("info", `POST /peer/claim-seat: fp=${auth.fingerprint} patch=${payload.patch_id} seat=${result.seat}`);
     sendJson(res, 200, { ok: true, seat: result.seat, patch_id: payload.patch_id });
-  } finally {
-    db.close();
-    udb.close();
-  }
+  });
 }
 
 /**
@@ -2341,18 +2352,7 @@ async function handlePeerHeartbeat(req: IncomingMessage, res: ServerResponse): P
     return;
   }
 
-  // AGT-2878: users.db read-only (the listener has no write access to
-  // it); the seat/event/rate-limit writes go to listener.db. Peer HTTP
-  // activity therefore no longer refreshes users.last_seen_at.
-  const udb = openServerDb({ readOnly: true });
-  let db: DatabaseSync;
-  try {
-    db = openListenerDb();
-  } catch (err) {
-    udb.close();
-    throw err;
-  }
-  try {
+  await withPeerDbs(async (udb, db) => {
     const userRow = findUserByStampPubkey(udb, auth.pubkeyPem);
 
     const now = Date.now();
@@ -2369,10 +2369,7 @@ async function handlePeerHeartbeat(req: IncomingMessage, res: ServerResponse): P
     appendEvent(db, payload.patch_id, "heartbeat", payload.claimant_fp, { seat }, now);
 
     sendJson(res, 200, { ok: true, seat, patch_id: payload.patch_id });
-  } finally {
-    db.close();
-    udb.close();
-  }
+  });
 }
 
 /**
@@ -2429,18 +2426,7 @@ async function handlePeerReleaseSeat(req: IncomingMessage, res: ServerResponse):
     return;
   }
 
-  // AGT-2878: users.db read-only (the listener has no write access to
-  // it); the seat/event/rate-limit writes go to listener.db. Peer HTTP
-  // activity therefore no longer refreshes users.last_seen_at.
-  const udb = openServerDb({ readOnly: true });
-  let db: DatabaseSync;
-  try {
-    db = openListenerDb();
-  } catch (err) {
-    udb.close();
-    throw err;
-  }
-  try {
+  await withPeerDbs(async (udb, db) => {
     const userRow = findUserByStampPubkey(udb, auth.pubkeyPem);
 
     const now = Date.now();
@@ -2450,10 +2436,7 @@ async function handlePeerReleaseSeat(req: IncomingMessage, res: ServerResponse):
 
     logLine("info", `POST /peer/release-seat: fp=${auth.fingerprint} patch=${payload.patch_id} released=${released}`);
     sendJson(res, 200, { ok: true, released, patch_id: payload.patch_id });
-  } finally {
-    db.close();
-    udb.close();
-  }
+  });
 }
 
 /**
@@ -2534,18 +2517,7 @@ async function handlePeerReReviewRequest(req: IncomingMessage, res: ServerRespon
     return;
   }
 
-  // AGT-2878: users.db read-only (the listener has no write access to
-  // it); the seat/event/rate-limit writes go to listener.db. Peer HTTP
-  // activity therefore no longer refreshes users.last_seen_at.
-  const udb = openServerDb({ readOnly: true });
-  let db: DatabaseSync;
-  try {
-    db = openListenerDb();
-  } catch (err) {
-    udb.close();
-    throw err;
-  }
-  try {
+  await withPeerDbs(async (udb, db) => {
     const userRow = findUserByStampPubkey(udb, auth.pubkeyPem);
 
     const patch = findPatch(db, payload.patch_id);
@@ -2627,10 +2599,7 @@ async function handlePeerReReviewRequest(req: IncomingMessage, res: ServerRespon
       seat_holders_notified: notified.length,
       ...(notified.length === 0 ? { note: "no active seat-holders to notify" } : {}),
     });
-  } finally {
-    db.close();
-    udb.close();
-  }
+  });
 }
 
 /**
@@ -2714,18 +2683,7 @@ async function handlePeerRegisterExtra(req: IncomingMessage, res: ServerResponse
     return;
   }
 
-  // AGT-2878: users.db read-only (the listener has no write access to
-  // it); the seat/event/rate-limit writes go to listener.db. Peer HTTP
-  // activity therefore no longer refreshes users.last_seen_at.
-  const udb = openServerDb({ readOnly: true });
-  let db: DatabaseSync;
-  try {
-    db = openListenerDb();
-  } catch (err) {
-    udb.close();
-    throw err;
-  }
-  try {
+  await withPeerDbs(async (udb, db) => {
     const userRow = findUserByStampPubkey(udb, auth.pubkeyPem);
 
     // AGT-2253: the patch must exist and the caller must be allowed to see
@@ -2761,10 +2719,7 @@ async function handlePeerRegisterExtra(req: IncomingMessage, res: ServerResponse
 
     logLine("info", `POST /peer/register-extra: fp=${auth.fingerprint} patch=${payload.patch_id}`);
     sendJson(res, 200, { ok: true, patch_id: payload.patch_id });
-  } finally {
-    db.close();
-    udb.close();
-  }
+  });
 }
 
 // ─── Server lifecycle ─────────────────────────────────────────────────
@@ -2874,6 +2829,14 @@ export function startServer(
     // AGT-454: the SSE peer-review event stream (GET /peer/events) is mounted
     // inline in the request handler above, gated on resolvePeerReviewsEnabled().
     // No separate attach step is needed (it replaced the WS upgrade handler).
+    // AGT-2878: create listener.db's tables up front (on the server the
+    // entrypoint hands over an empty file) so the poll worker can open it
+    // read-only.
+    try {
+      openListenerDb().close();
+    } catch (err) {
+      logLine("error", `listener-db: init failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
     // AGT-454 G3: arm the seat-TTL sweeper when peer reviews are enabled.
     startSeatSweepWorker();
     // peer-events-delivery: arm the cross-process event poll worker so SSE

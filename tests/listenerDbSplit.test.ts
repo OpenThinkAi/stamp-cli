@@ -142,7 +142,7 @@ describe("stamp-enroll broker: forged redemptions are refused (AGT-2878)", () =>
       const token = mint(fx, "member");
       const r = broker(fx, { token, ssh_pubkey: INVITEE_SSH_LINE, short_name: "mallory", [field]: 1 });
       assert.equal(r.outcome?.status, 400);
-      assert.equal(r.outcome?.body.error, "request_unknown_field");
+      assert.equal(r.outcome?.body.error, `request_unknown_field: ${field}`);
       withDb(fx, (db) => assert.equal(findInvite(db, token)?.consumed_at, null));
     });
   }

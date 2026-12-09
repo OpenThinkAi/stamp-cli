@@ -197,8 +197,15 @@ mkdir -p "$STAMP_STATE_DIR"
 chown root:git "$STAMP_STATE_DIR"
 chmod 3771 "$STAMP_STATE_DIR"
 STAMP_LISTENER_DIR="$STAMP_STATE_DIR/listener"
+# .stamp-state is git-writable, so a git-shell escapee could have created
+# listener/ (or a hardlink inside it) before this boot. Only root may own
+# it; refuse rather than chown whatever is there.
 if [ -L "$STAMP_LISTENER_DIR" ]; then
   echo "error: $STAMP_LISTENER_DIR is a symlink; refusing to boot" >&2
+  exit 1
+fi
+if [ -e "$STAMP_LISTENER_DIR" ] && [ "$(stat -c %u "$STAMP_LISTENER_DIR")" != 0 ]; then
+  echo "error: $STAMP_LISTENER_DIR exists but is not owned by root; refusing to boot (inspect it, remove it, and redeploy)" >&2
   exit 1
 fi
 mkdir -p "$STAMP_LISTENER_DIR"
@@ -214,9 +221,15 @@ _seed_ok=1
 # Pin both DB files whatever the seeder managed (never via a symlink). If the
 # seeder failed before creating listener.db, create it empty — sqlite treats
 # a zero-length file as an empty DB, and the listener creates its tables.
+# A hardlinked users.db (link count > 1) could point the chown at another
+# file on the volume — e.g. the review key — so it is left alone, loudly.
 if [ -f "$STAMP_STATE_DIR/users.db" ] && [ ! -L "$STAMP_STATE_DIR/users.db" ]; then
-  chown git:stamp-db "$STAMP_STATE_DIR/users.db"
-  chmod 0640 "$STAMP_STATE_DIR/users.db"
+  if [ "$(stat -c %h "$STAMP_STATE_DIR/users.db")" = 1 ]; then
+    chown git:stamp-db "$STAMP_STATE_DIR/users.db"
+    chmod 0640 "$STAMP_STATE_DIR/users.db"
+  else
+    echo "WARNING: $STAMP_STATE_DIR/users.db has more than one hard link; not re-pinning its owner or mode (investigate)" >&2
+  fi
 fi
 # Upgrade (AGT-2264 → AGT-2878): sidecars an earlier image left behind may
 # carry group stamp-db and mode 0660. Hand them to git, closed to the
@@ -228,8 +241,8 @@ for _side in "$STAMP_STATE_DIR/users.db-journal" "$STAMP_STATE_DIR/users.db-wal"
 done
 unset _side
 _ldb="$STAMP_LISTENER_DIR/listener.db"
-if [ -L "$_ldb" ]; then
-  echo "error: $_ldb is a symlink; refusing to boot" >&2
+if [ -L "$_ldb" ] || { [ -e "$_ldb" ] && [ "$(stat -c %h "$_ldb")" != 1 ]; }; then
+  echo "error: $_ldb is a symlink or has more than one hard link; refusing to boot" >&2
   exit 1
 fi
 [ -e "$_ldb" ] || : > "$_ldb"

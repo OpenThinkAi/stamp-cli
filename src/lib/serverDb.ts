@@ -393,6 +393,16 @@ function ensurePrUrlColumn(db: DatabaseSync): void {
 /** Tables that moved from users.db to listener.db (AGT-2878). */
 const LISTENER_TABLES = ["peer_review_patches", "peer_review_events"] as const;
 
+/** The peer tables still inside users.db (pre-AGT-2878 layout); empty once
+ *  migrateListenerTables has run. */
+export function legacyListenerTables(serverDb: DatabaseSync): string[] {
+  return (serverDb
+    .prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${LISTENER_TABLES.map(() => "?").join(",")})`,
+    )
+    .all(...LISTENER_TABLES) as Array<{ name: string }>).map((r) => r.name);
+}
+
 export interface ListenerMigrationResult {
   /** Rows copied per table (0 when nothing was left to move). */
   copied: Record<string, number>;
@@ -417,11 +427,7 @@ export function migrateListenerTables(
   listenerDb: DatabaseSync,
 ): ListenerMigrationResult {
   const result: ListenerMigrationResult = { copied: {}, dropped: [] };
-  const present = (serverDb
-    .prepare(
-      `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${LISTENER_TABLES.map(() => "?").join(",")})`,
-    )
-    .all(...LISTENER_TABLES) as Array<{ name: string }>).map((r) => r.name);
+  const present = legacyListenerTables(serverDb);
   if (present.length === 0) return result;
 
   listenerDb.exec("BEGIN IMMEDIATE");

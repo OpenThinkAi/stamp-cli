@@ -135,9 +135,10 @@ access:
 - **Invites are redeemed by a broker, not the listener.** `/invite/accept`
   is passed to `stamp-enroll`, which runs as `git` through one no-argument
   sudoers rule. It takes the role only from the invite row and enforces
-  expiry and single use. A request naming any other role (owner included)
-  is refused and the invite left unused. Tokens are stored as SHA-256
-  hashes.
+  expiry and single use. The listener drops any `role` a client sends; a
+  forwarded request naming a role other than the invite's (owner included)
+  is refused by the broker and the invite left unused. Tokens are stored
+  as SHA-256 hashes.
 - **Residual risk:** a compromised listener can still enroll whatever an
   invite redeemed through it grants, by swapping in its own key for that
   invitee's, and can read the membership DB and the cached review

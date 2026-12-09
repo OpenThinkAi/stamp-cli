@@ -429,7 +429,7 @@ set +e; as op stamp-break-glass list >"$k/out" 2>&1; rc=$?; set -e
 set +e; as op /usr/local/sbin/stamp-break-glass list >"$k/out" 2>&1; rc=$?; set -e
 [ $rc -eq 2 ] || fail "/usr/local/sbin/stamp-break-glass was reachable over SSH (exit $rc)"
 /usr/local/sbin/stamp-break-glass add --role owner "$k/op.pub" >/dev/null || fail "break-glass promote failed"
-[ "$(stat -c "%U:%G %a" /srv/git/.stamp-state/users.db)" = "root:stamp-db 660" ] || fail "users.db not root:stamp-db 0660 after break-glass"
+[ "$(stat -c "%U:%G %a" /srv/git/.stamp-state/users.db)" = "git:stamp-db 640" ] || fail "users.db not git:stamp-db 0640 after break-glass"
 
 # Revoke gone through the documented CLI path.
 gone_name=$(/usr/local/sbin/stamp-break-glass list | awk -F"\t" -v fp="$(fp gone)" "\$4==fp {print \$5}")
@@ -885,9 +885,10 @@ const {DatabaseSync}=require("node:sqlite");
 const db=new DatabaseSync("/srv/git/.stamp-state/users.db");
 db.exec("CREATE TABLE peer_review_patches (patch_id TEXT PRIMARY KEY, requested_by_fp TEXT NOT NULL, base_sha TEXT NOT NULL, head_sha TEXT NOT NULL, repo TEXT NOT NULL, broadcast_at INTEGER NOT NULL, seat_1_holder TEXT, seat_2_holder TEXT, seat_1_claimed_at INTEGER, seat_2_claimed_at INTEGER, pr_url TEXT)");
 db.exec("CREATE TABLE peer_review_events (id INTEGER PRIMARY KEY AUTOINCREMENT, patch_id TEXT NOT NULL, event_type TEXT NOT NULL, actor_fp TEXT NOT NULL, occurred_at INTEGER NOT NULL, payload TEXT NOT NULL)");
-db.prepare("INSERT INTO peer_review_patches VALUES (?,?,?,?,?,?,?,NULL,?,NULL,NULL)").run("legacy-patch","fp-a","0".repeat(40),"1".repeat(40),"acme/w",1,"fp-b",1);
-db.prepare("INSERT INTO peer_review_events (patch_id,event_type,actor_fp,occurred_at,payload) VALUES (?,?,?,?,?)").run("legacy-patch","pr-opened","fp-a",1,"{}");
+// Fresh timestamps: stamp-workers runs a retention pass at start.
 const n=Math.floor(Date.now()/1000);
+db.prepare("INSERT INTO peer_review_patches VALUES (?,?,?,?,?,?,NULL,NULL,NULL,NULL,NULL)").run("legacy-patch","fp-a","0".repeat(40),"1".repeat(40),"acme/w",n);
+db.prepare("INSERT INTO peer_review_events (patch_id,event_type,actor_fp,occurred_at,payload) VALUES (?,?,?,?,?)").run("legacy-patch","pr-opened","fp-a",n,"{}");
 const op=db.prepare("SELECT id FROM users LIMIT 1").get().id;
 db.prepare("INSERT INTO invites(token,role,invited_by,created_at,expires_at) VALUES(?,?,?,?,?)").run("legacy-plaintext-2878","member",op,n,n+3600);
 LEGACY
@@ -936,8 +937,8 @@ if(left!==0){console.error("peer tables still in users.db");process.exit(1)}
 const plain=u.prepare("SELECT COUNT(*) AS n FROM invites WHERE token NOT LIKE ?").get("sha256:%").n;
 if(plain!==0){console.error("plaintext invite token left");process.exit(1)}
 const l=new DatabaseSync("/srv/git/.stamp-state/listener/listener.db",{readOnly:true});
-const p=l.prepare("SELECT seat_1_holder FROM peer_review_patches WHERE patch_id=?").get("legacy-patch");
-if(!p||p.seat_1_holder!=="fp-b"){console.error("legacy patch not in listener.db");process.exit(1)}
+const p=l.prepare("SELECT requested_by_fp, repo FROM peer_review_patches WHERE patch_id=?").get("legacy-patch");
+if(!p||p.requested_by_fp!=="fp-a"||p.repo!=="acme/w"){console.error("legacy patch not in listener.db");process.exit(1)}
 if(l.prepare("SELECT COUNT(*) AS n FROM peer_review_events WHERE patch_id=?").get("legacy-patch").n!==1){console.error("legacy event not in listener.db");process.exit(1)}
 CHECK
 node /tmp/check2878.cjs || fail "AGT-2878 boot migration did not convert the planted layout"
