@@ -25,7 +25,11 @@
 FROM node:24-alpine3.24@sha256:06d7adf3e0ef61a13f1d28682726366f97a15aa1888c934d3ecec86c33918b53 AS builder
 WORKDIR /build
 COPY package.json package-lock.json tsconfig.json tsup.config.ts ./
-RUN npm ci
+# --ignore-scripts: no dependency lifecycle script runs in the stage that
+# builds the hook bundles and root-run helpers. The build needs none:
+# esbuild finds its platform binary through the optional @esbuild/*
+# package npm installs anyway (publish.yml builds the same way).
+RUN npm ci --ignore-scripts
 COPY src ./src
 RUN npm run build
 
