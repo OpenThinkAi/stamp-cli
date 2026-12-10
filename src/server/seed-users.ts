@@ -43,6 +43,9 @@ import {
   ENV_SEED_MARKER,
   findUserBySshFingerprint,
   getServerMeta,
+  legacyListenerTables,
+  migrateListenerTables,
+  openListenerDb,
   openServerDb,
   setServerMeta,
   suggestUniqueShortName,
@@ -54,6 +57,7 @@ import {
   sshPubkeyBody,
   type SshPubkey,
 } from "../lib/sshKeys.js";
+import { hashLegacyInviteTokens } from "../lib/invites.js";
 
 const AUTHORIZED_KEYS = process.env["AUTHORIZED_KEYS"] ?? "";
 
@@ -88,7 +92,44 @@ function reportDropped(db: DatabaseSync, pubkeys: SshPubkey[]): void {
   );
 }
 
+/**
+ * AGT-2878 boot-time layout step, run every boot (as root, before any
+ * service starts) whether or not AUTHORIZED_KEYS is set:
+ *   - creates users.db (and its schema) if missing — the listener can no
+ *     longer create it, it only reads it;
+ *   - moves the peer-review tables out of users.db into listener.db. Only
+ *     then does this root process open listener.db, a file the listener
+ *     can write: once migrated, root never parses it again (the entrypoint
+ *     creates it empty and the listener creates its tables);
+ *   - rewrites any plaintext invite token to its sha256 form.
+ * All idempotent. The two DBs are separate connections, never ATTACHed.
+ */
+function prepareStateDbs(): void {
+  const db = openServerDb();
+  try {
+    if (legacyListenerTables(db).length > 0) {
+      const ldb = openListenerDb();
+      try {
+        const m = migrateListenerTables(db, ldb);
+        const counts = Object.entries(m.copied).map(([t, n]) => `${t}=${n}`).join(", ");
+        console.log(
+          `stamp-seed-users: moved ${m.dropped.join(", ")} from users.db to listener.db (${counts} row(s)) (AGT-2878)`,
+        );
+      } finally {
+        ldb.close();
+      }
+    }
+    const hashed = hashLegacyInviteTokens(db);
+    if (hashed > 0) {
+      console.log(`stamp-seed-users: stored ${hashed} pending invite token(s) as sha256 hashes (AGT-2878)`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
 function main(): void {
+  prepareStateDbs();
   if (AUTHORIZED_KEYS.trim().length === 0) {
     console.log("stamp-seed-users: AUTHORIZED_KEYS env var unset or empty; nothing to bootstrap");
     return;

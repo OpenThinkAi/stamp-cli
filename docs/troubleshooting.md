@@ -617,6 +617,28 @@ On every boot, before sshd starts, the server re-installs the stamp hooks into e
 
 Warnings (`skipping symlinked repo path`, `was a symlink; replacing the link`, `removed '<key>' from <path>`) do not stop the boot, but each one means something in a repo directory was not as stamp left it. Investigate how it got there.
 
+## `/invite/accept` or peer endpoints return 500 after a crash
+
+Since AGT-2878 the HTTP listener opens `users.db` read-only, in a directory
+where it can't create files. If a `git`-run writer (an SSH verb,
+`stamp-enroll`) crashed mid-transaction and left a hot
+`/srv/git/.stamp-state/users.db-journal`, the listener's reads fail until the
+next `git` writer rolls the journal back. Any SSH verb that writes (for
+example `stamp users list` touching `last_seen_at`) or a container restart
+clears it. The SSH key resolver runs as `git` and is unaffected.
+
+`/invite/accept` answering 500 with `enrollment broker` in the container log
+means the listener could not run `sudo -n -u git /usr/local/sbin/stamp-enroll`
+(missing sudoers rule or binary — rebuild the image) or the broker failed.
+
+## Stamp server refuses to boot: `listener ... is not owned by root` or `more than one hard link`
+
+The entrypoint found `/srv/git/.stamp-state/listener/` owned by someone other
+than root, or `listener.db` hardlinked. Only root creates these, so treat it
+as a sign of tampering by a process with `git` access: inspect, remove the
+directory, and redeploy. The peer-review board starts empty; membership
+(`users.db`) is unaffected.
+
 ## When all else fails
 
 - `stamp log --limit 5` — see what recently landed (or didn't)

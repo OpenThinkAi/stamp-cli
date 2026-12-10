@@ -41,12 +41,14 @@
  */
 
 import { verbCrashLine } from "./verbCrash.js";
+import type { DatabaseSync } from "node:sqlite";
 import {
   appendEvent,
   checkAndConsumeToken,
   findUserBySshFingerprint,
   findPatch,
   insertPatch,
+  openListenerDb,
   openServerDb,
   touchLastSeen,
 } from "../lib/serverDb.js";
@@ -184,6 +186,7 @@ async function main(): Promise<void> {
   }
 
   const db = openServerDb({ skipChmod: true });
+  let ldb: DatabaseSync | null = null;
   try {
     const callerRow = findUserBySshFingerprint(db, caller.fingerprint);
     if (!callerRow) {
@@ -279,7 +282,10 @@ async function main(): Promise<void> {
     // same patch by its author is a no-op (no second event); a patch id
     // another member already broadcast is refused cleanly instead of
     // crashing on the primary key.
-    const existing = findPatch(db, payload.patch_id);
+    // AGT-2878: the peer-review board lives in listener.db (its own
+    // connection; never ATTACHed to users.db).
+    ldb = openListenerDb();
+    const existing = findPatch(ldb, payload.patch_id);
     if (existing) {
       if (existing.requested_by_fp === payload.requested_by_fp) {
         process.stdout.write(
@@ -297,7 +303,7 @@ async function main(): Promise<void> {
 
     // Persist patch row + event.
     const now = Date.now();
-    insertPatch(db, {
+    insertPatch(ldb, {
       patch_id: payload.patch_id,
       requested_by_fp: payload.requested_by_fp,
       base_sha: payload.base_sha,
@@ -307,7 +313,7 @@ async function main(): Promise<void> {
     }, now);
 
     // payloadWithoutSigForVerify is the canonical payload (no signature) — reuse it for events.
-    appendEvent(db, payload.patch_id, "pr-opened", payload.requested_by_fp, payloadWithoutSigForVerify, now);
+    appendEvent(ldb, payload.patch_id, "pr-opened", payload.requested_by_fp, payloadWithoutSigForVerify, now);
 
     // Fan out to subscribed listeners for this org (in-process stub only).
     const org = payload.repo.split("/")[0] ?? payload.repo;
@@ -322,6 +328,7 @@ async function main(): Promise<void> {
       JSON.stringify({ ok: true, patch_id: payload.patch_id }) + "\n",
     );
   } finally {
+    ldb?.close();
     db.close();
   }
 }

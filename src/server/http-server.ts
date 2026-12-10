@@ -61,7 +61,14 @@ import {
 } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
-import { consumeInviteToken, markInviteConsumer } from "../lib/invites.js";
+import {
+  resolveEnrollArgv,
+  runEnrollBroker,
+  validateAcceptBody,
+  type AcceptBody,
+  type EnrollOutcome,
+  type ValidatedAccept,
+} from "../lib/enrollment.js";
 import {
   appendEvent,
   checkAndConsumeToken,
@@ -71,20 +78,17 @@ import {
   findUserById,
   findUserByShortName,
   findUserByStampPubkey,
-  insertUser,
   maxPeerReviewEventId,
+  openListenerDb,
   openServerDb,
   releaseSeat,
   resolveServerRetentionPolicy,
-  retiredShortNameHolder,
   sweepExpiredSeats,
   sweepServerRetention,
   touchHeartbeat,
-  touchLastSeen,
   type PeerReviewPatchRow,
   type UserRow,
 } from "../lib/serverDb.js";
-import { parseSshPubkey, sshPubkeyBody } from "../lib/sshKeys.js";
 import { isCallerAuthorizedForOrg, mayReceiveRepoEvents } from "../lib/repoAccess.js";
 import { verifyBytes } from "../lib/signing.js";
 import { fingerprintFromPem } from "../lib/keys.js";
@@ -122,20 +126,6 @@ const MAX_BODY_BYTES = 16 * 1024;
 const WEBHOOK_MAX_BODY_BYTES = 64 * 1024;
 // 5-second coalescing window — see `scheduleWebhookRefresh` below.
 const WEBHOOK_COALESCE_WINDOW_MS = 5_000;
-const SHORT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
-// Stamp signing pubkeys are PEM-wrapped SPKI. Loose shape check here
-// (anchored so trailing/leading garbage doesn't slip in); the real
-// validation happens at trust-grant time when the key is consumed.
-const STAMP_PUBKEY_PEM_RE =
-  /^\s*-----BEGIN PUBLIC KEY-----[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----\s*$/;
-
-interface AcceptBody {
-  token?: unknown;
-  ssh_pubkey?: unknown;
-  stamp_pubkey?: unknown;
-  short_name?: unknown;
-}
-
 let logPrefix = "stamp-http-server";
 
 /** Process name on every log line. stamp-workers sets its own (AGT-2264) so
@@ -201,150 +191,20 @@ async function readBody(
   });
 }
 
-interface ValidatedAccept {
-  token: string;
-  ssh_pubkey: string;
-  ssh_fp: string;
-  short_name: string;
-  stamp_pubkey: string | null;
-}
-
-function validateAcceptBody(body: AcceptBody):
-  | { ok: true; data: ValidatedAccept }
-  | { ok: false; status: number; error: string } {
-  if (typeof body.token !== "string" || body.token.length === 0) {
-    return { ok: false, status: 400, error: "token_required" };
-  }
-  // Bound the token length to defeat anyone passing a 16KB-shaped token
-  // as a side-channel timing probe. Real tokens are 43 chars (32 bytes
-  // base64url no padding).
-  if (body.token.length > 128) {
-    return { ok: false, status: 400, error: "token_malformed" };
-  }
-  if (typeof body.ssh_pubkey !== "string" || body.ssh_pubkey.length === 0) {
-    return { ok: false, status: 400, error: "ssh_pubkey_required" };
-  }
-  if (typeof body.short_name !== "string" || !SHORT_NAME_RE.test(body.short_name)) {
-    return { ok: false, status: 400, error: "short_name_malformed" };
-  }
-  let parsed;
-  try {
-    parsed = parseSshPubkey(body.ssh_pubkey);
-  } catch (e) {
-    return {
-      ok: false,
-      status: 400,
-      error: `ssh_pubkey_invalid: ${(e as Error).message}`,
-    };
-  }
-
-  let stamp_pubkey: string | null = null;
-  if (body.stamp_pubkey !== undefined && body.stamp_pubkey !== null) {
-    if (typeof body.stamp_pubkey !== "string") {
-      return { ok: false, status: 400, error: "stamp_pubkey_malformed" };
-    }
-    if (!STAMP_PUBKEY_PEM_RE.test(body.stamp_pubkey)) {
-      return { ok: false, status: 400, error: "stamp_pubkey_not_pem" };
-    }
-    stamp_pubkey = body.stamp_pubkey;
-  }
-
-  return {
-    ok: true,
-    data: {
-      token: body.token,
-      // AGT-2249: store the comment-stripped key, like the AUTHORIZED_KEYS
-      // seed path (AGT-422). The comment is conventionally user@host (PII)
-      // and sshd matches on the blob, not the comment.
-      ssh_pubkey: sshPubkeyBody(parsed),
-      ssh_fp: parsed.fingerprint,
-      short_name: body.short_name,
-      stamp_pubkey,
-    },
-  };
-}
-
-interface AcceptOutcome {
-  status: number;
-  body: Record<string, unknown>;
-}
-
-function acceptInvite(data: ValidatedAccept): AcceptOutcome {
-  // skipChmod: HTTP server runs as the stamp-http user, but the DB file is
-  // root-owned (chmod fails with EPERM unless caller is owner).
-  // entrypoint.sh handles boot-time perm tightening as root; the
-  // in-process chmod would be redundant even if it could succeed.
-  const db = openServerDb({ skipChmod: true });
-  try {
-    // AGT-2270: a name a removed or renamed member used to hold is
-    // reserved (see retired_short_names), checked before the token is
-    // consumed so the invitee can retry with another name.
-    if (retiredShortNameHolder(db, data.short_name) !== null) {
-      return { status: 409, body: { ok: false, error: "short_name_retired" } };
-    }
-    const consumed = consumeInviteToken(db, data.token);
-    if (!consumed.ok) {
-      const statusByReason: Record<typeof consumed.reason, number> = {
-        not_found: 404,
-        expired: 410,
-        already_consumed: 410,
-      };
-      return {
-        status: statusByReason[consumed.reason],
-        body: { ok: false, error: `invite_${consumed.reason}` },
-      };
-    }
-
-    // The consume above committed its own transaction; a failure on the
-    // user insert below leaves the token consumed but no user row
-    // created. We treat that as "operator must mint a new invite"
-    // rather than rolling back — preserves the single-use property
-    // against retry storms. UNIQUE-constraint collisions on
-    // short_name / ssh_fp are operator/input errors (the invitee picked
-    // a name already taken, or is trying to enroll a key already in the
-    // table); other failures are propagated as internal_error upstream.
-    let user_id: number;
-    try {
-      user_id = insertUser(db, {
-        short_name: data.short_name,
-        ssh_pubkey: data.ssh_pubkey,
-        ssh_fp: data.ssh_fp,
-        stamp_pubkey: data.stamp_pubkey,
-        role: consumed.row.role,
-        source: "invite",
-        invited_by: consumed.row.invited_by,
-      });
-    } catch (e) {
-      const msg = (e as Error).message;
-      if (msg.includes("users.ssh_fp")) {
-        return {
-          status: 409,
-          body: { ok: false, error: "ssh_pubkey_already_registered" },
-        };
-      }
-      if (msg.includes("users.short_name")) {
-        return {
-          status: 409,
-          body: { ok: false, error: "short_name_taken" },
-        };
-      }
-      throw e;
-    }
-
-    markInviteConsumer(db, data.token, user_id);
-
-    return {
-      status: 200,
-      body: {
-        ok: true,
-        user_id,
-        role: consumed.row.role,
-        short_name: data.short_name,
-      },
-    };
-  } finally {
-    db.close();
-  }
+/**
+ * POST /invite/accept (AGT-2878). The listener cannot write users.db, so it
+ * only shape-checks the body here and hands the redemption to the
+ * enrollment broker (stamp-enroll, git user, one sudoers rule), which
+ * re-validates everything and takes the role from the invite alone. Only the
+ * validated fields are forwarded; the client cannot name a role.
+ */
+async function acceptInvite(data: ValidatedAccept): Promise<EnrollOutcome> {
+  return runEnrollBroker(resolveEnrollArgv(), {
+    token: data.token,
+    ssh_pubkey: data.ssh_pubkey,
+    short_name: data.short_name,
+    ...(data.stamp_pubkey !== null ? { stamp_pubkey: data.stamp_pubkey } : {}),
+  });
 }
 
 async function handlePost(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -377,7 +237,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse): Promise<vo
     return;
   }
   try {
-    const outcome = acceptInvite(v.data);
+    const outcome = await acceptInvite(v.data);
     logLine(
       outcome.status === 200 ? "info" : "warn",
       `invite/accept short_name=${v.data.short_name} status=${outcome.status}`,
@@ -1319,9 +1179,18 @@ const retentionSweepState: { handle: ReturnType<typeof setInterval> | null } = {
 function runServerRetentionSweepTick(): void {
   try {
     const policy = resolveServerRetentionPolicy();
+    // stamp-workers (git): verdicts in users.db, peer tables in listener.db
+    // (AGT-2878). Two connections, never ATTACHed together.
     const db = openServerDb({ skipChmod: true });
+    let ldb: DatabaseSync;
     try {
-      const r = sweepServerRetention(db, policy);
+      ldb = openListenerDb();
+    } catch (err) {
+      db.close();
+      throw err;
+    }
+    try {
+      const r = sweepServerRetention(db, ldb, policy);
       if (r.eventsScrubbed + r.eventsDeleted + r.patchesDeleted + r.verdictsDeleted > 0) {
         logLine(
           "info",
@@ -1330,6 +1199,7 @@ function runServerRetentionSweepTick(): void {
         );
       }
     } finally {
+      ldb.close();
       db.close();
     }
   } catch (err) {
@@ -1383,7 +1253,7 @@ export function startSeatSweepWorker(): void {
   const handle = setInterval(() => {
     const ttlSec = resolvePeerReviewLimit("SEAT_TTL_SECONDS", SEAT_TTL_SECONDS_DEFAULT);
     try {
-      const db = openServerDb({ skipChmod: true });
+      const db = openListenerDb();
       try {
         const cleared = sweepExpiredSeats(db, ttlSec);
         if (cleared > 0) {
@@ -1525,15 +1395,18 @@ function runPeerEventsPollTick(): void {
   peerEventsPollState.inflight = true;
   peerEventsPollState.tickCount += 1;
   try {
-    const db = openServerDb({ readOnly: true });
+    const ldb = openListenerDb({ readOnly: true });
+    let db: DatabaseSync | null = null;
     try {
-      const rows = findPeerReviewEventsAfter(db, peerEventsPollState.cursor);
+      const rows = findPeerReviewEventsAfter(ldb, peerEventsPollState.cursor);
+      if (rows.length > 0) db = openServerDb({ readOnly: true });
+      const udb = db;
       // AGT-2256: re-resolve each subscriber's CURRENT role/grants once per
       // tick, so a revoked grant, demotion or removed user stops delivery
       // without waiting for the stream to reconnect.
       const callers = new Map<number, UserRow | null>();
       const callerFor = (userId: number): UserRow | null => {
-        if (!callers.has(userId)) callers.set(userId, findUserById(db, userId));
+        if (!callers.has(userId)) callers.set(userId, udb ? findUserById(udb, userId) : null);
         return callers.get(userId) ?? null;
       };
       for (const row of rows) {
@@ -1575,7 +1448,7 @@ function runPeerEventsPollTick(): void {
           // A malformed repo (no "<org>/<repo>") is delivered to no one —
           // same fail-closed rule as the in-process path.
           if (!org || !repoName) continue;
-          if (!mayReceiveRepoEvents(db, caller, org, repoName)) continue;
+          if (!udb || !mayReceiveRepoEvents(udb, caller, org, repoName)) continue;
           pushEventToSseClient(fp, event);
         }
         // Advance cursor past this row.
@@ -1584,7 +1457,8 @@ function runPeerEventsPollTick(): void {
         }
       }
     } finally {
-      db.close();
+      db?.close();
+      ldb.close();
     }
   } catch (err) {
     logLine(
@@ -1618,7 +1492,7 @@ export function startPeerEventsPollWorker(): void {
 
   // Initialize cursor: don't replay history.
   try {
-    const db = openServerDb({ readOnly: true });
+    const db = openListenerDb({ readOnly: true });
     try {
       peerEventsPollState.cursor = maxPeerReviewEventId(db);
     } finally {
@@ -2229,6 +2103,26 @@ function bindPayloadIdentity(
 }
 
 /**
+ * AGT-2878: the two DB handles every peer POST handler needs — users.db
+ * READ-ONLY (the listener has no write access to it) and listener.db, where
+ * the seat/event/rate-limit writes go. Both are closed when `fn` settles.
+ * Peer HTTP activity therefore no longer refreshes users.last_seen_at.
+ */
+async function withPeerDbs(fn: (udb: DatabaseSync, db: DatabaseSync) => Promise<void>): Promise<void> {
+  const udb = openServerDb({ readOnly: true });
+  try {
+    const db = openListenerDb();
+    try {
+      await fn(udb, db);
+    } finally {
+      db.close();
+    }
+  } finally {
+    udb.close();
+  }
+}
+
+/**
  * AGT-2253: may the authenticated caller act on (claim a seat on / register
  * as an extra for) this patch? Mirrors the SSE delivery gate (AGT-2256):
  * the caller must be allowed to receive the patch repo's events
@@ -2350,11 +2244,8 @@ async function handlePeerClaimSeat(req: IncomingMessage, res: ServerResponse): P
     return;
   }
 
-  const db = openServerDb({ skipChmod: true });
-  try {
-    // touch last_seen for this user (by stamp-fp = auth.fingerprint).
-    const userRow = findUserByStampPubkey(db, auth.pubkeyPem);
-    if (userRow) touchLastSeen(db, userRow.id);
+  await withPeerDbs(async (udb, db) => {
+    const userRow = findUserByStampPubkey(udb, auth.pubkeyPem);
 
     // AGT-2253: the caller must be allowed to see the patch repo's events.
     // claimSeatTx would report patch_not_found too; refusing here keeps the
@@ -2366,7 +2257,7 @@ async function handlePeerClaimSeat(req: IncomingMessage, res: ServerResponse): P
       sendJson(res, 409, { ok: false, error: "patch_not_found" });
       return;
     }
-    const access = authorizePatchAction(db, userRow, patchRow, payload.repo);
+    const access = authorizePatchAction(udb, userRow, patchRow, payload.repo);
     if (!access.ok) {
       logLine("warn", `POST /peer/claim-seat: fp=${auth.fingerprint} patch=${payload.patch_id} refused: ${access.reason}`);
       sendJson(res, access.status, { ok: false, error: access.error, reason: access.reason });
@@ -2400,9 +2291,7 @@ async function handlePeerClaimSeat(req: IncomingMessage, res: ServerResponse): P
 
     logLine("info", `POST /peer/claim-seat: fp=${auth.fingerprint} patch=${payload.patch_id} seat=${result.seat}`);
     sendJson(res, 200, { ok: true, seat: result.seat, patch_id: payload.patch_id });
-  } finally {
-    db.close();
-  }
+  });
 }
 
 /**
@@ -2463,10 +2352,8 @@ async function handlePeerHeartbeat(req: IncomingMessage, res: ServerResponse): P
     return;
   }
 
-  const db = openServerDb({ skipChmod: true });
-  try {
-    const userRow = findUserByStampPubkey(db, auth.pubkeyPem);
-    if (userRow) touchLastSeen(db, userRow.id);
+  await withPeerDbs(async (udb, db) => {
+    const userRow = findUserByStampPubkey(udb, auth.pubkeyPem);
 
     const now = Date.now();
     const seat = touchHeartbeat(db, payload.patch_id, payload.claimant_fp, now);
@@ -2482,9 +2369,7 @@ async function handlePeerHeartbeat(req: IncomingMessage, res: ServerResponse): P
     appendEvent(db, payload.patch_id, "heartbeat", payload.claimant_fp, { seat }, now);
 
     sendJson(res, 200, { ok: true, seat, patch_id: payload.patch_id });
-  } finally {
-    db.close();
-  }
+  });
 }
 
 /**
@@ -2541,10 +2426,8 @@ async function handlePeerReleaseSeat(req: IncomingMessage, res: ServerResponse):
     return;
   }
 
-  const db = openServerDb({ skipChmod: true });
-  try {
-    const userRow = findUserByStampPubkey(db, auth.pubkeyPem);
-    if (userRow) touchLastSeen(db, userRow.id);
+  await withPeerDbs(async (udb, db) => {
+    const userRow = findUserByStampPubkey(udb, auth.pubkeyPem);
 
     const now = Date.now();
     const released = releaseSeat(db, payload.patch_id, payload.claimant_fp);
@@ -2553,9 +2436,7 @@ async function handlePeerReleaseSeat(req: IncomingMessage, res: ServerResponse):
 
     logLine("info", `POST /peer/release-seat: fp=${auth.fingerprint} patch=${payload.patch_id} released=${released}`);
     sendJson(res, 200, { ok: true, released, patch_id: payload.patch_id });
-  } finally {
-    db.close();
-  }
+  });
 }
 
 /**
@@ -2636,10 +2517,8 @@ async function handlePeerReReviewRequest(req: IncomingMessage, res: ServerRespon
     return;
   }
 
-  const db = openServerDb({ skipChmod: true });
-  try {
-    const userRow = findUserByStampPubkey(db, auth.pubkeyPem);
-    if (userRow) touchLastSeen(db, userRow.id);
+  await withPeerDbs(async (udb, db) => {
+    const userRow = findUserByStampPubkey(udb, auth.pubkeyPem);
 
     const patch = findPatch(db, payload.patch_id);
     if (!patch) {
@@ -2661,7 +2540,7 @@ async function handlePeerReReviewRequest(req: IncomingMessage, res: ServerRespon
     const rawFilter = payload.reviewer_filter ?? [];
     if (rawFilter.length > 0) {
       for (const name of rawFilter) {
-        const ur = findUserByShortName(db, name);
+        const ur = findUserByShortName(udb, name);
         if (ur) {
           resolvedFilter.push(ur.ssh_fp);
         } else {
@@ -2720,9 +2599,7 @@ async function handlePeerReReviewRequest(req: IncomingMessage, res: ServerRespon
       seat_holders_notified: notified.length,
       ...(notified.length === 0 ? { note: "no active seat-holders to notify" } : {}),
     });
-  } finally {
-    db.close();
-  }
+  });
 }
 
 /**
@@ -2806,10 +2683,8 @@ async function handlePeerRegisterExtra(req: IncomingMessage, res: ServerResponse
     return;
   }
 
-  const db = openServerDb({ skipChmod: true });
-  try {
-    const userRow = findUserByStampPubkey(db, auth.pubkeyPem);
-    if (userRow) touchLastSeen(db, userRow.id);
+  await withPeerDbs(async (udb, db) => {
+    const userRow = findUserByStampPubkey(udb, auth.pubkeyPem);
 
     // AGT-2253: the patch must exist and the caller must be allowed to see
     // its repo's events. (Before, a missing patch was silently accepted.)
@@ -2818,7 +2693,7 @@ async function handlePeerRegisterExtra(req: IncomingMessage, res: ServerResponse
       sendJson(res, 409, { ok: false, error: "patch_not_found" });
       return;
     }
-    const access = authorizePatchAction(db, userRow, patchRow, payload.repo);
+    const access = authorizePatchAction(udb, userRow, patchRow, payload.repo);
     if (!access.ok) {
       logLine("warn", `POST /peer/register-extra: fp=${auth.fingerprint} patch=${payload.patch_id} refused: ${access.reason}`);
       sendJson(res, access.status, { ok: false, error: access.error, reason: access.reason });
@@ -2844,9 +2719,7 @@ async function handlePeerRegisterExtra(req: IncomingMessage, res: ServerResponse
 
     logLine("info", `POST /peer/register-extra: fp=${auth.fingerprint} patch=${payload.patch_id}`);
     sendJson(res, 200, { ok: true, patch_id: payload.patch_id });
-  } finally {
-    db.close();
-  }
+  });
 }
 
 // ─── Server lifecycle ─────────────────────────────────────────────────
@@ -2956,6 +2829,14 @@ export function startServer(
     // AGT-454: the SSE peer-review event stream (GET /peer/events) is mounted
     // inline in the request handler above, gated on resolvePeerReviewsEnabled().
     // No separate attach step is needed (it replaced the WS upgrade handler).
+    // AGT-2878: create listener.db's tables up front (on the server the
+    // entrypoint hands over an empty file) so the poll worker can open it
+    // read-only.
+    try {
+      openListenerDb().close();
+    } catch (err) {
+      logLine("error", `listener-db: init failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
     // AGT-454 G3: arm the seat-TTL sweeper when peer reviews are enabled.
     startSeatSweepWorker();
     // peer-events-delivery: arm the cross-process event poll worker so SSE

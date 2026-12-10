@@ -220,6 +220,21 @@ Read these before deploying this release; details are in the entries below.
 
 ### Security
 
+- **The HTTP listener can no longer write the membership DB** (AGT-2878;
+  server image rebuild required). The public `stamp-http` listener used to
+  share a writable `users.db` with the `git` user, so a listener compromise
+  could write a user row with any role, owner included. Now `users.db` is
+  `git:stamp-db 0640` in a `root:git 3771` directory: the listener reads it
+  and can create nothing beside it. Its writable state (peer-review patches,
+  events, its own rate limits) moves to
+  `/srv/git/.stamp-state/listener/listener.db`, which grants no access.
+  `/invite/accept` is redeemed by a new broker, `stamp-enroll`. It runs as
+  `git` through one no-argument sudoers rule and takes the role from the
+  invite row only. A request naming another role (owner included) is
+  refused, and the invite stays unused. Invite tokens are now stored as
+  SHA-256 hashes. The first boot moves the peer tables and hashes pending
+  tokens, idempotently. The invite-accept request and responses are
+  unchanged. Peer HTTP requests no longer update `last_seen_at`.
 - **`stamp init` now writes a `stamp-verify.yml` that uses the locked
   verifier install** (AGT-2874). `VERIFY_ACTION_REF` moves from the v3.2.0
   action, which ran an unlocked `npm install -g` with install scripts

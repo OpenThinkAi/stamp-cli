@@ -429,7 +429,7 @@ set +e; as op stamp-break-glass list >"$k/out" 2>&1; rc=$?; set -e
 set +e; as op /usr/local/sbin/stamp-break-glass list >"$k/out" 2>&1; rc=$?; set -e
 [ $rc -eq 2 ] || fail "/usr/local/sbin/stamp-break-glass was reachable over SSH (exit $rc)"
 /usr/local/sbin/stamp-break-glass add --role owner "$k/op.pub" >/dev/null || fail "break-glass promote failed"
-[ "$(stat -c "%U:%G %a" /srv/git/.stamp-state/users.db)" = "root:stamp-db 660" ] || fail "users.db not root:stamp-db 0660 after break-glass"
+[ "$(stat -c "%U:%G %a" /srv/git/.stamp-state/users.db)" = "git:stamp-db 640" ] || fail "users.db not git:stamp-db 0640 after break-glass"
 
 # Revoke gone through the documented CLI path.
 gone_name=$(/usr/local/sbin/stamp-break-glass list | awk -F"\t" -v fp="$(fp gone)" "\$4==fp {print \$5}")
@@ -723,11 +723,20 @@ echo "docker-boot-smoke: hook refresh replaces planted symlinks without touching
 #   - as stamp-http: /etc/stamp/env, the review-signing key, the mirror
 #     deploy keys, the prompts cache and repos (incl. a pre-upgrade
 #     world-readable one, closed on reboot) are unreadable, /srv/git can't
-#     be listed, there is no sudo right — but users.db is writable;
-#   - the endpoints still work: /healthz; /invite/accept writes a row the
-#     git-run SSH key resolver honours (the new key logs in); a signed
-#     webhook is handed to stamp-workers, which refreshes the cache; the
-#     peer endpoints are live (signature check, not 404).
+#     be listed, its only sudo right is the stamp-enroll broker;
+#   - AGT-2878: as stamp-http, users.db is readable but NOT writable (file
+#     mode, and a real sqlite UPDATE fails), nothing can be created in
+#     .stamp-state or listener/, listener.db is writable; a forged
+#     redemption through the broker asking for owner (or admin on a member
+#     invite) is refused and leaves the invite unused;
+#   - the endpoints still work: /healthz; /invite/accept enrolls the key
+#     with the invited role, through the broker, and the git-run SSH key
+#     resolver honours it (the new key logs in); a signed webhook is handed
+#     to stamp-workers, which refreshes the cache; the peer endpoints are
+#     live (signature check, not 404);
+#   - after a restart with the pre-AGT-2878 layout planted (peer tables and
+#     a plaintext invite inside users.db), the boot moves the tables to
+#     listener.db and hashes the token.
 echo "docker-boot-smoke: asserting the HTTP listener runs as stamp-http with an allowlisted env (AGT-2264)…"
 listen_pre='set -e
 if [ ! -d /opt/prompts.git ]; then
@@ -804,30 +813,61 @@ done
 for d in /srv/git /srv/git/.ssh-client-keys /srv/git/listen-smoke.git /srv/git/.prompts-cache; do
   asl "ls $d" >/dev/null 2>&1 && fail "stamp-http can list $d"
 done
-asl "sudo -n -l" >/dev/null 2>&1 && fail "stamp-http has a sudo rule"
 asl "sudo -n /usr/local/sbin/stamp-sign-approval \"\"" </dev/null >/dev/null 2>&1 && fail "stamp-http can run the signing helper"
-asl "test -w /srv/git/.stamp-state/users.db" || fail "stamp-http cannot write users.db"
-[ "$(stat -c "%U:%G %a" /srv/git/.stamp-state/users.db)" = "root:stamp-db 660" ] || fail "users.db is $(stat -c "%U:%G %a" /srv/git/.stamp-state/users.db)"
-[ "$(stat -c "%U:%G %a" /srv/git/.stamp-state)" = "root:stamp-db 3770" ] || fail ".stamp-state is $(stat -c "%U:%G %a" /srv/git/.stamp-state)"
+asl "sudo -n -l" > "$k/sudol" 2>&1 || true
+grep -q "/usr/local/sbin/stamp-enroll" "$k/sudol" || { cat "$k/sudol" >&2; fail "stamp-http lacks the stamp-enroll sudo rule"; }
+grep -E "stamp-sign-approval|stamp-ensure-repo-key|ALL\)? *ALL *$" "$k/sudol" && fail "stamp-http has a sudo rule beyond stamp-enroll"
+asl "sudo -n -u git /usr/local/sbin/stamp-enroll extra-arg" </dev/null >/dev/null 2>&1 && fail "sudo admitted stamp-enroll with an argument"
+asl "sudo -n -u root /usr/local/sbin/stamp-enroll" </dev/null >/dev/null 2>&1 && fail "stamp-http can run stamp-enroll as root"
+# AGT-2878: users.db is read-only to the listener.
+[ "$(stat -c "%U:%G %a" /srv/git/.stamp-state/users.db)" = "git:stamp-db 640" ] || fail "users.db is $(stat -c "%U:%G %a" /srv/git/.stamp-state/users.db)"
+[ "$(stat -c "%U:%G %a" /srv/git/.stamp-state)" = "root:git 3771" ] || fail ".stamp-state is $(stat -c "%U:%G %a" /srv/git/.stamp-state)"
+[ "$(stat -c "%U:%G %a" /srv/git/.stamp-state/listener)" = "root:stamp-db 750" ] || fail "listener dir is $(stat -c "%U:%G %a" /srv/git/.stamp-state/listener)"
+[ "$(stat -c "%U:%G %a" /srv/git/.stamp-state/listener/listener.db)" = "root:stamp-db 660" ] || fail "listener.db is $(stat -c "%U:%G %a" /srv/git/.stamp-state/listener/listener.db)"
+asl "test -r /srv/git/.stamp-state/users.db" || fail "stamp-http cannot read users.db"
+asl "test -w /srv/git/.stamp-state/users.db" && fail "stamp-http can write users.db"
+asl "test -w /srv/git/.stamp-state/listener/listener.db" || fail "stamp-http cannot write listener.db"
+asl "touch /srv/git/.stamp-state/users.db-journal" 2>/dev/null && fail "stamp-http can create files in .stamp-state"
+asl "touch /srv/git/.stamp-state/listener/listener.db-journal" 2>/dev/null && fail "stamp-http can create files in listener/"
+cat > /tmp/w2878.cjs <<W2878
+const {DatabaseSync}=require("node:sqlite");
+const db=new DatabaseSync("/srv/git/.stamp-state/users.db");
+db.prepare("UPDATE users SET role=?").run("owner");
+W2878
+chmod 0644 /tmp/w2878.cjs
+asl "node /tmp/w2878.cjs" >/dev/null 2>&1 && fail "stamp-http wrote users.db through sqlite"
+[ "$(node -e "const {DatabaseSync}=require(\"node:sqlite\");const db=new DatabaseSync(\"/srv/git/.stamp-state/users.db\",{readOnly:true});process.stdout.write(String(db.prepare(\"SELECT COUNT(*) AS n FROM users WHERE role=?\").get(\"owner\").n))")" = 0 ] || fail "an owner row appeared after the listener write attempt"
 
 # --- endpoints still work ------------------------------------------------
 node -e "fetch(\"http://127.0.0.1:8080/healthz\").then(r=>process.exit(r.status===200?0:1),()=>process.exit(1))" || fail "/healthz failed"
 op_id=$(node -e "const {DatabaseSync}=require(\"node:sqlite\");const db=new DatabaseSync(\"/srv/git/.stamp-state/users.db\",{readOnly:true});process.stdout.write(String(db.prepare(\"SELECT id FROM users LIMIT 1\").get().id))")
-# Minted as git: the git user still writes the DB alongside stamp-http.
+# Minted as git, the only writer of the DB. Tokens are stored as sha256 (AGT-2878).
 cat > /tmp/mint2264.cjs <<MINT
 const {DatabaseSync}=require("node:sqlite");
+const h=(t)=>"sha256:"+require("node:crypto").createHash("sha256").update(t).digest("hex");
 const db=new DatabaseSync("/srv/git/.stamp-state/users.db");
 const n=Math.floor(Date.now()/1000);
-db.prepare("INSERT INTO invites(token,role,invited_by,created_at,expires_at) VALUES(?,?,?,?,?)").run("smoketoken2264","member",Number(process.argv[2]),n,n+3600);
+db.prepare("INSERT INTO invites(token,role,invited_by,created_at,expires_at) VALUES(?,?,?,?,?)").run(h(process.argv[3]),"member",Number(process.argv[2]),n,n+3600);
 MINT
 chmod 0644 /tmp/mint2264.cjs
-su -s /bin/sh git -c "node /tmp/mint2264.cjs $op_id" || fail "git could not mint an invite"
+su -s /bin/sh git -c "node /tmp/mint2264.cjs $op_id smoketoken2264" || fail "git could not mint an invite"
+# A forged redemption straight to the broker, as the listener would send it:
+# asking for owner, then for admin, on a member invite. Both refused; the
+# invite stays usable for the honest accept below.
+newpub=$(cat "$k/new.pub")
+for forged_role in owner admin; do
+  printf "{\"token\":\"smoketoken2264\",\"ssh_pubkey\":\"%s\",\"short_name\":\"smoke-forged\",\"role\":\"%s\"}" "$newpub" "$forged_role" > "$k/forged.json"
+  chmod 0644 "$k/forged.json"; chmod 0755 "$k"
+  out=$(asl "sudo -n -u git /usr/local/sbin/stamp-enroll < $k/forged.json") || fail "broker failed on a forged request: $out"
+  echo "$out" | grep -q "\"status\":403" || fail "forged role=$forged_role redemption was not refused: $out"
+done
 node -e "
 const pub=require(\"fs\").readFileSync(process.argv[1],\"utf8\").trim();
 fetch(\"http://127.0.0.1:8080/invite/accept\",{method:\"POST\",headers:{\"content-type\":\"application/json\"},body:JSON.stringify({token:\"smoketoken2264\",ssh_pubkey:pub,short_name:\"smoke-new\"})})
 .then(async r=>{const b=await r.text();if(r.status!==200){console.error(r.status,b);process.exit(1)}})
 .catch(e=>{console.error(e);process.exit(1)})" "$k/new.pub" || fail "/invite/accept failed"
 as new list-stamp-repos >/dev/null || fail "key enrolled through /invite/accept cannot log in"
+[ "$(node -e "const {DatabaseSync}=require(\"node:sqlite\");const db=new DatabaseSync(\"/srv/git/.stamp-state/users.db\",{readOnly:true});const r=db.prepare(\"SELECT role FROM users WHERE short_name=?\").get(\"smoke-new\");process.stdout.write(r?r.role:\"none\")")" = member ] || fail "/invite/accept did not enroll with the invited role"
 node -e "
 const c=require(\"crypto\");const body=Buffer.from(\"{}\");
 const sig=\"sha256=\"+c.createHmac(\"sha256\",\"smoke-hook-secret\").update(body).digest(\"hex\");
@@ -836,10 +876,27 @@ fetch(\"http://127.0.0.1:8080/webhook/prompts\",{method:\"POST\",headers:{\"x-hu
 [ "$(cat /run/stamp-http/prompts-refresh)" = "smoke-delivery-2264" ] || fail "webhook did not write the refresh trigger"
 code=$(node -e "fetch(\"http://127.0.0.1:8080/peer/claim-seat\",{method:\"POST\",body:\"{}\"}).then(r=>process.stdout.write(String(r.status)),()=>process.stdout.write(\"ERR\"))")
 case "$code" in 400|401|403) ;; *) fail "/peer/claim-seat returned $code (want an auth/validation refusal, not 404/5xx)" ;; esac
-rm -rf "$k" /tmp/mint2264.cjs /etc/stamp/operator.pub
+rm -rf "$k" /tmp/mint2264.cjs /tmp/w2878.cjs /etc/stamp/operator.pub
 # Roll the DB back to the pre-upgrade layout; the next boot must convert it.
-chgrp git /srv/git/.stamp-state /srv/git/.stamp-state/users.db
-chmod 1770 /srv/git/.stamp-state
+# AGT-2878: plant the peer tables (with a row) and a plaintext invite inside
+# users.db, as an AGT-2264-era image left them.
+cat > /tmp/legacy2878.cjs <<LEGACY
+const {DatabaseSync}=require("node:sqlite");
+const db=new DatabaseSync("/srv/git/.stamp-state/users.db");
+db.exec("CREATE TABLE peer_review_patches (patch_id TEXT PRIMARY KEY, requested_by_fp TEXT NOT NULL, base_sha TEXT NOT NULL, head_sha TEXT NOT NULL, repo TEXT NOT NULL, broadcast_at INTEGER NOT NULL, seat_1_holder TEXT, seat_2_holder TEXT, seat_1_claimed_at INTEGER, seat_2_claimed_at INTEGER, pr_url TEXT)");
+db.exec("CREATE TABLE peer_review_events (id INTEGER PRIMARY KEY AUTOINCREMENT, patch_id TEXT NOT NULL, event_type TEXT NOT NULL, actor_fp TEXT NOT NULL, occurred_at INTEGER NOT NULL, payload TEXT NOT NULL)");
+// Fresh timestamps: stamp-workers runs a retention pass at start.
+const n=Math.floor(Date.now()/1000);
+db.prepare("INSERT INTO peer_review_patches VALUES (?,?,?,?,?,?,NULL,NULL,NULL,NULL,NULL)").run("legacy-patch","fp-a","0".repeat(40),"1".repeat(40),"acme/w",n);
+db.prepare("INSERT INTO peer_review_events (patch_id,event_type,actor_fp,occurred_at,payload) VALUES (?,?,?,?,?)").run("legacy-patch","pr-opened","fp-a",n,"{}");
+const op=db.prepare("SELECT id FROM users LIMIT 1").get().id;
+db.prepare("INSERT INTO invites(token,role,invited_by,created_at,expires_at) VALUES(?,?,?,?,?)").run("legacy-plaintext-2878","member",op,n,n+3600);
+LEGACY
+node /tmp/legacy2878.cjs || fail "could not plant the pre-AGT-2878 layout"
+rm -f /tmp/legacy2878.cjs
+chown root:stamp-db /srv/git/.stamp-state /srv/git/.stamp-state/users.db
+chmod 3770 /srv/git/.stamp-state
+chmod 0660 /srv/git/.stamp-state/users.db
 '
 if ! docker exec "$LISTEN_CONTAINER" sh -c "$listen_boot1"; then
   echo "error: HTTP listener isolation assertion failed (AGT-2264) — see above." >&2
@@ -867,9 +924,25 @@ listen_boot2="$listen_common"'
 [ "$(awk "/^Uid:/{print \$2}" /proc/$L/status)" = "$(id -u stamp-http)" ] || fail "listener uid is not stamp-http after restart"
 asl "cat /srv/git/legacy-smoke.git/HEAD" >/dev/null 2>&1 && fail "pre-upgrade repo still readable by stamp-http after reboot"
 [ "$(stat -c "%a" /srv/git/legacy-smoke.git)" = "750" ] || fail "legacy repo mode is $(stat -c "%a" /srv/git/legacy-smoke.git), want 750"
-[ "$(stat -c "%U:%G %a" /srv/git/.stamp-state)" = "root:stamp-db 3770" ] || fail "pre-upgrade .stamp-state not converted: $(stat -c "%U:%G %a" /srv/git/.stamp-state)"
-[ "$(stat -c "%U:%G %a" /srv/git/.stamp-state/users.db)" = "root:stamp-db 660" ] || fail "pre-upgrade users.db not converted: $(stat -c "%U:%G %a" /srv/git/.stamp-state/users.db)"
-asl "test -w /srv/git/.stamp-state/users.db" || fail "stamp-http cannot write the converted users.db"
+[ "$(stat -c "%U:%G %a" /srv/git/.stamp-state)" = "root:git 3771" ] || fail "pre-upgrade .stamp-state not converted: $(stat -c "%U:%G %a" /srv/git/.stamp-state)"
+[ "$(stat -c "%U:%G %a" /srv/git/.stamp-state/users.db)" = "git:stamp-db 640" ] || fail "pre-upgrade users.db not converted: $(stat -c "%U:%G %a" /srv/git/.stamp-state/users.db)"
+asl "test -w /srv/git/.stamp-state/users.db" && fail "stamp-http can write the converted users.db"
+# AGT-2878 migration: peer tables moved out of users.db, rows kept; the
+# plaintext invite token is now its sha256.
+cat > /tmp/check2878.cjs <<CHECK
+const {DatabaseSync}=require("node:sqlite");
+const u=new DatabaseSync("/srv/git/.stamp-state/users.db",{readOnly:true});
+const left=u.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name LIKE ?").get("peer_review%").n;
+if(left!==0){console.error("peer tables still in users.db");process.exit(1)}
+const plain=u.prepare("SELECT COUNT(*) AS n FROM invites WHERE token NOT LIKE ?").get("sha256:%").n;
+if(plain!==0){console.error("plaintext invite token left");process.exit(1)}
+const l=new DatabaseSync("/srv/git/.stamp-state/listener/listener.db",{readOnly:true});
+const p=l.prepare("SELECT requested_by_fp, repo FROM peer_review_patches WHERE patch_id=?").get("legacy-patch");
+if(!p||p.requested_by_fp!=="fp-a"||p.repo!=="acme/w"){console.error("legacy patch not in listener.db");process.exit(1)}
+if(l.prepare("SELECT COUNT(*) AS n FROM peer_review_events WHERE patch_id=?").get("legacy-patch").n!==1){console.error("legacy event not in listener.db");process.exit(1)}
+CHECK
+node /tmp/check2878.cjs || fail "AGT-2878 boot migration did not convert the planted layout"
+rm -f /tmp/check2878.cjs
 [ "$(stat -c "%U:%G %a" /srv/git/.stamp-state/review-signing-key.pem)" = "root:root 600" ] || fail "review key is $(stat -c "%U:%G %a" /srv/git/.stamp-state/review-signing-key.pem) after restart"
 node -e "fetch(\"http://127.0.0.1:8080/healthz\").then(r=>process.exit(r.status===200?0:1),()=>process.exit(1))" || fail "/healthz failed after restart"
 # AGT-2270: the listener runs under a restart loop; kill it and expect a

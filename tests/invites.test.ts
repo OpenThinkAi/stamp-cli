@@ -24,6 +24,7 @@ import {
   consumeInviteToken,
   findInvite,
   generateInviteToken,
+  hashInviteToken,
   markInviteConsumer,
   mintInvite,
   TOKEN_LENGTH_CHARS,
@@ -87,7 +88,8 @@ describe("mintInvite + consumeInviteToken", () => {
         const result = consumeInviteToken(db, minted.token);
         assert.equal(result.ok, true);
         if (!result.ok) return;
-        assert.equal(result.row.token, minted.token);
+        // AGT-2878: the row holds the sha256 of the token, never the token.
+        assert.equal(result.row.token, hashInviteToken(minted.token));
         assert.equal(result.row.role, "member");
         assert.equal(result.row.invited_by, id);
       } finally {

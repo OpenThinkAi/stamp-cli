@@ -1,16 +1,25 @@
 /**
  * Membership sqlite for the stamp server.
  *
- * Lives on the persistent volume at /srv/git/.stamp-state/users.db. Holds:
+ * Two files on the persistent volume (AGT-2878 split them):
+ *
+ * users.db (/srv/git/.stamp-state/users.db) — authorization state. The
+ * public stamp-http listener can READ it but never write it. Holds:
  *   - users: SSH pubkey → role (owner/admin/member), optional stamp signing
  *     pubkey, source provenance (env / bootstrap / invite / manual)
  *   - invites: single-use, time-bounded tokens an admin mints to onboard
- *     a teammate (phase 2)
+ *     a teammate (phase 2). Redeemed only by the git-run enrollment broker
+ *     (stamp-enroll, src/lib/enrollment.ts), never by the listener.
+ *   - rate_limits, server_verdicts, user_repo_grants, retired_short_names
+ *   - server_meta: one-shot server state, e.g. the AUTHORIZED_KEYS
+ *     bootstrap marker (AGT-2260)
+ *
+ * listener.db (/srv/git/.stamp-state/listener/listener.db) — the state the
+ * listener writes. Nothing in it grants access to anything. Holds:
  *   - peer_review_patches: one row per broadcast PR (AGT-427)
  *   - peer_review_events: append-only event log for peer-agentic reviews
  *     (AGT-427)
- *   - server_meta: one-shot server state, e.g. the AUTHORIZED_KEYS
- *     bootstrap marker (AGT-2260)
+ *   - rate_limits: the listener's own buckets (claim-seat, register-extra)
  *
  * Two access modes:
  *   - Writable (boot-time seed, admin operations): opens the DB read/write,
@@ -27,7 +36,7 @@
 
 import { chmodSync, existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { ensureDir } from "./paths.js";
 
 export type Role = "owner" | "admin" | "member";
@@ -76,6 +85,79 @@ export function resolveServerDbPath(explicit?: string): string {
   return DEFAULT_SERVER_DB_PATH;
 }
 
+/** Default on-server path of the listener DB (AGT-2878). */
+export const DEFAULT_LISTENER_DB_PATH = "/srv/git/.stamp-state/listener/listener.db";
+
+/**
+ * Resolve the listener DB path. Precedence:
+ *   1. Explicit path (tests)
+ *   2. Next to a test-relocated users.db: `<dir of STAMP_SERVER_DB_PATH>/
+ *      listener/listener.db`, so a test that points STAMP_SERVER_DB_PATH at
+ *      a temp dir gets a matching listener DB without extra wiring
+ *   3. DEFAULT_LISTENER_DB_PATH (production; the entrypoint refuses any
+ *      STAMP_SERVER_DB_PATH other than the default, so 2 resolves to 3)
+ * There is deliberately no env override of its own: every process that
+ * opens it (listener, workers, SSH verbs) must agree on one file.
+ */
+export function resolveListenerDbPath(explicit?: string): string {
+  if (explicit) return explicit;
+  const serverEnv = process.env["STAMP_SERVER_DB_PATH"];
+  if (serverEnv && serverEnv.length > 0) return listenerDbPathFor(serverEnv);
+  return DEFAULT_LISTENER_DB_PATH;
+}
+
+/** The listener DB that sits beside a given users.db:
+ *  `<dir>/listener/listener.db`. */
+export function listenerDbPathFor(serverDbPath: string): string {
+  return join(dirname(serverDbPath), "listener", "listener.db");
+}
+
+export interface OpenListenerDbOpts {
+  /** Override the on-disk location. */
+  path?: string;
+  /** Open read-only; skips schema init. */
+  readOnly?: boolean;
+}
+
+/**
+ * Open the listener DB (AGT-2878). Both the stamp-http listener and git-run
+ * processes (stamp-pr-opened, stamp-workers) open it; it holds no
+ * authorization state.
+ *
+ * journal_mode=MEMORY on every connection: on the server the listener/
+ * directory is root-owned and writable by nobody else, so no process —
+ * least of all a compromised listener — can create a file in it. That
+ * rules out a planted `listener.db-journal` (a hot journal the next writer
+ * would replay, or a symlink a git-run writer would write through). With
+ * the rollback journal kept in memory, sqlite never needs to create one.
+ * The cost: a crash in the middle of a write can leave listener.db
+ * damaged. It holds only the peer-review board, so that is acceptable.
+ * A connection that forgot the pragma would fail to create its journal
+ * (EACCES) rather than write anywhere unexpected.
+ *
+ * trusted_schema=OFF: the listener can write this file, so the git-run
+ * side treats its schema as untrusted. Never ATTACH users.db to a
+ * connection that has listener.db open (or the reverse): a trigger planted
+ * in listener.db could then write authorization state.
+ */
+export function openListenerDb(opts: OpenListenerDbOpts = {}): DatabaseSync {
+  const path = resolveListenerDbPath(opts.path);
+  const readOnly = opts.readOnly ?? false;
+  // Tests and dev only: on the server the entrypoint has created the
+  // directory (root:stamp-db 0750) and the file before any service starts.
+  if (!readOnly && !existsSync(dirname(path))) {
+    ensureDir(dirname(path), 0o750);
+  }
+  const db = new DatabaseSync(path, { readOnly });
+  db.exec("PRAGMA busy_timeout = 5000");
+  db.exec("PRAGMA trusted_schema = OFF");
+  if (!readOnly) {
+    db.exec("PRAGMA journal_mode = MEMORY");
+    initListenerSchema(db);
+  }
+  return db;
+}
+
 export interface OpenServerDbOpts {
   /** Override the on-disk location. Required for tests. */
   path?: string;
@@ -94,36 +176,27 @@ export function openServerDb(opts: OpenServerDbOpts = {}): DatabaseSync {
 
   if (!readOnly) {
     const dir = dirname(path);
-    ensureDir(dir, 0o3770);
+    ensureDir(dir, 0o3771);
     if (!opts.skipChmod) {
-      // 0o3770 = setgid (2) + sticky (1) + rwx for owner + rwx for group + nothing
-      // for other. Matches the chmod entrypoint.sh sets, intentionally:
-      //   - The 0o770 portion is required for sqlite to write its
-      //     `-journal` sidecar in this dir on every transaction (the
-      //     git user that runs the HTTP server and SSH wrappers needs
-      //     CREATE access). At 0o750 sqlite silently demotes the
-      //     connection to read-only and every UPDATE throws "attempt
-      //     to write a readonly database".
-      //   - The sticky bit prevents the git-group from renaming or
-      //     deleting files in this dir that ARE NOT owned by git —
-      //     so any future root-owned state file landing here is
-      //     protected from a git-shell-escapee even though the dir
-      //     is otherwise group-writable.
-      //   - The setgid bit (2, AGT-2264) makes every file created in
-      //     the dir — sqlite's -journal sidecar included — inherit the
-      //     dir's group (stamp-db), whichever user created it. The git
-      //     user and the stamp-http listener both write this DB with
-      //     different primary groups; without setgid a hot journal left
-      //     by a crash of one is unreadable to the other, wedging the DB
-      //     (including the SSH key resolver) until root intervenes.
-      // We must mirror the sticky + setgid bits here (not just rely on
-      // entrypoint.sh) because seed-users.ts opens the DB writable
-      // (no skipChmod) as root at boot, and a chmod 0o770 here
-      // would silently STRIP the bits entrypoint just set.
-      // ensureDir no-ops on an existing directory, so this explicit
-      // chmod is what re-applies sticky+770 on a redeploy where the
-      // dir was created at an earlier looser mode.
-      chmodSync(dir, 0o3770);
+      // 0o3771 = setgid (2) + sticky (1) + rwx owner + rwx group + x other.
+      // Matches the chmod entrypoint.sh sets (root:git, AGT-2878):
+      //   - group rwx: the git user creates sqlite's `-journal` sidecar in
+      //     this dir on every transaction. Without create access sqlite
+      //     silently demotes the connection to read-only and every UPDATE
+      //     throws "attempt to write a readonly database".
+      //   - other x only: the stamp-http listener traverses to read
+      //     users.db (via the stamp-db group on the file) and to reach
+      //     listener/, but can create, rename or delete nothing here — so
+      //     it can't plant a hot journal for the next writer to replay.
+      //   - sticky (1): git can't rename or delete files here it doesn't
+      //     own (the root-owned review-signing key).
+      //   - setgid (2): files created here inherit the dir's group.
+      // We must mirror the bits here (not just rely on entrypoint.sh)
+      // because seed-users.ts opens the DB writable (no skipChmod) as root
+      // at boot; a plain chmod here would strip what entrypoint just set.
+      // ensureDir no-ops on an existing directory, so this explicit chmod
+      // is what re-applies the mode on a redeploy.
+      chmodSync(dir, 0o3771);
     }
   }
 
@@ -140,18 +213,15 @@ export function openServerDb(opts: OpenServerDbOpts = {}): DatabaseSync {
     db.exec("PRAGMA foreign_keys = ON");
     initSchema(db);
     if (!opts.skipChmod && existsSync(path)) {
-      // root:stamp-db 0660 (AGT-2264; root:git before). The HTTP server
-      // (stamp-http user, stamp-db group) writes new user rows
-      // on invite-accept; the AuthorizedKeysCommand resolver also runs
-      // as git but opens readOnly:true so the write bit is dormant on
-      // its path. Chown is the operator's responsibility (entrypoint.sh
-      // sets root:git after each boot); we only set the mode bits.
+      // git:stamp-db 0640 (AGT-2878; root:stamp-db 0660 before). git
+      // writes it; the stamp-http listener (stamp-db group) can only read
+      // it. Chown is entrypoint.sh's (and stamp-break-glass's) job; we
+      // only set the mode bits.
       //
-      // Callers running as the git user (mint-invite, http-server) must
-      // pass skipChmod:true — only the file owner can chmod on Linux,
-      // and entrypoint.sh has already tightened perms by the time those
-      // callers run.
-      chmodSync(path, 0o660);
+      // Callers running as the git user (mint-invite, the SSH verbs,
+      // stamp-enroll) pass skipChmod:true — entrypoint.sh has already
+      // pinned the perms by the time they run.
+      chmodSync(path, 0o640);
     }
   }
 
@@ -211,6 +281,52 @@ function initSchema(db: DatabaseSync): void {
       PRIMARY KEY (reviewer, diff_sha256, prompt_sha256)
     );
 
+    -- AGT-2252: per-user repo authorization. A member may only have a
+    -- per-repo prompt override applied to their review (and, once any
+    -- grant exists for them, may only request reviews) for the
+    -- <org>/<repo> pairs granted here. repo = '*' grants the whole org.
+    -- org/repo are stored lowercased (GitHub slugs are case-insensitive).
+    -- Owners/admins are the server operators and are never scoped.
+    -- Brand-new table; additive, never ALTERed here.
+    CREATE TABLE IF NOT EXISTS user_repo_grants (
+      user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      org         TEXT NOT NULL,
+      repo        TEXT NOT NULL,
+      granted_by  INTEGER,
+      created_at  INTEGER NOT NULL,
+      PRIMARY KEY (user_id, org, repo)
+    );
+
+    -- AGT-2260: small key/value store for one-shot server state. Holds
+    -- the AUTHORIZED_KEYS bootstrap marker (ENV_SEED_MARKER) so the env
+    -- var seeds the users table once, on first boot, and never resurrects
+    -- a user an operator later removed. Brand-new table; additive.
+    -- AGT-2270: short_names freed by \`stamp users remove\`, \`prune-idle\`
+    -- or a rename. \`stamp trust grant <name>\` resolves a name to a key,
+    -- so a member must not be able to take over a name someone else was
+    -- known by; owners/admins may still assign one explicitly. user_id is
+    -- the last holder (who may take it back). Brand-new table; additive.
+    CREATE TABLE IF NOT EXISTS retired_short_names (
+      short_name  TEXT PRIMARY KEY,
+      user_id     INTEGER NOT NULL,
+      retired_at  INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS server_meta (
+      key         TEXT PRIMARY KEY,
+      value       TEXT NOT NULL,
+      updated_at  INTEGER NOT NULL
+    );
+  `);
+}
+
+/**
+ * listener.db schema (AGT-2878): the peer-review board and the listener's
+ * own rate-limit buckets. These tables lived in users.db before; boot-time
+ * migrateListenerTables() moves existing rows over.
+ */
+function initListenerSchema(db: DatabaseSync): void {
+  db.exec(`
     -- AGT-427: peer-agentic review patches. One row per broadcast PR.
     -- seat_N_holder is the fingerprint of the agent that claimed the seat;
     -- seat_N_claimed_at is the unix-second timestamp of the last heartbeat
@@ -249,52 +365,109 @@ function initSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_pr_events_patch_id
       ON peer_review_events(patch_id);
 
-    -- AGT-2252: per-user repo authorization. A member may only have a
-    -- per-repo prompt override applied to their review (and, once any
-    -- grant exists for them, may only request reviews) for the
-    -- <org>/<repo> pairs granted here. repo = '*' grants the whole org.
-    -- org/repo are stored lowercased (GitHub slugs are case-insensitive).
-    -- Owners/admins are the server operators and are never scoped.
-    -- Brand-new table; additive, never ALTERed here.
-    CREATE TABLE IF NOT EXISTS user_repo_grants (
-      user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      org         TEXT NOT NULL,
-      repo        TEXT NOT NULL,
-      granted_by  INTEGER,
-      created_at  INTEGER NOT NULL,
-      PRIMARY KEY (user_id, org, repo)
-    );
 
-    -- AGT-2260: small key/value store for one-shot server state. Holds
-    -- the AUTHORIZED_KEYS bootstrap marker (ENV_SEED_MARKER) so the env
-    -- var seeds the users table once, on first boot, and never resurrects
-    -- a user an operator later removed. Brand-new table; additive.
-    -- AGT-2270: short_names freed by \`stamp users remove\`, \`prune-idle\`
-    -- or a rename. \`stamp trust grant <name>\` resolves a name to a key,
-    -- so a member must not be able to take over a name someone else was
-    -- known by; owners/admins may still assign one explicitly. user_id is
-    -- the last holder (who may take it back). Brand-new table; additive.
-    CREATE TABLE IF NOT EXISTS retired_short_names (
-      short_name  TEXT PRIMARY KEY,
-      user_id     INTEGER NOT NULL,
-      retired_at  INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS server_meta (
-      key         TEXT PRIMARY KEY,
-      value       TEXT NOT NULL,
-      updated_at  INTEGER NOT NULL
+    -- The listener's own token buckets (claim-seat, register-extra). Same
+    -- shape as users.db's rate_limits; kept apart so the listener never
+    -- needs write access to users.db.
+    CREATE TABLE IF NOT EXISTS rate_limits (
+      subject_id  INTEGER NOT NULL,
+      action      TEXT NOT NULL,
+      tokens      REAL NOT NULL,
+      updated_at  INTEGER NOT NULL,
+      PRIMARY KEY (subject_id, action)
     );
   `);
+  ensurePrUrlColumn(db);
+}
 
-  // AGT-431: additive boot-safe column — pr_url on peer_review_patches.
-  // SQLite lacks ADD COLUMN IF NOT EXISTS, so we guard with PRAGMA table_info.
-  // Pre-existing rows keep NULL pr_url; new pr-opened broadcasts populate it.
+/** AGT-431: additive boot-safe column — pr_url on peer_review_patches.
+ *  SQLite lacks ADD COLUMN IF NOT EXISTS, so guard with PRAGMA table_info.
+ *  Pre-existing rows keep NULL pr_url; new pr-opened broadcasts populate it. */
+function ensurePrUrlColumn(db: DatabaseSync): void {
   const cols = db.prepare("PRAGMA table_info(peer_review_patches)").all() as Array<{ name: string }>;
-  const hasPrUrl = cols.some((c) => c.name === "pr_url");
-  if (!hasPrUrl) {
+  if (!cols.some((c) => c.name === "pr_url")) {
     db.exec("ALTER TABLE peer_review_patches ADD COLUMN pr_url TEXT");
   }
+}
+
+/** Tables that moved from users.db to listener.db (AGT-2878). */
+const LISTENER_TABLES = ["peer_review_patches", "peer_review_events"] as const;
+
+/** The peer tables still inside users.db (pre-AGT-2878 layout); empty once
+ *  migrateListenerTables has run. */
+export function legacyListenerTables(serverDb: DatabaseSync): string[] {
+  return (serverDb
+    .prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${LISTENER_TABLES.map(() => "?").join(",")})`,
+    )
+    .all(...LISTENER_TABLES) as Array<{ name: string }>).map((r) => r.name);
+}
+
+export interface ListenerMigrationResult {
+  /** Rows copied per table (0 when nothing was left to move). */
+  copied: Record<string, number>;
+  /** Tables dropped from users.db. */
+  dropped: string[];
+}
+
+/**
+ * Move the peer-review tables out of users.db into listener.db (AGT-2878).
+ * Run once per boot by stamp-seed-users, as root, before any service
+ * starts. Idempotent: the tables' presence in users.db is the only marker.
+ * Rows are copied with their primary keys (INSERT OR IGNORE), the
+ * listener.db write commits, and only then are the tables dropped from
+ * users.db — a crash between the two re-copies on the next boot without
+ * duplicating anything.
+ *
+ * Rows are read through the users.db connection and written through the
+ * listener.db one. The two files are never ATTACHed to one connection.
+ */
+export function migrateListenerTables(
+  serverDb: DatabaseSync,
+  listenerDb: DatabaseSync,
+): ListenerMigrationResult {
+  const result: ListenerMigrationResult = { copied: {}, dropped: [] };
+  const present = legacyListenerTables(serverDb);
+  if (present.length === 0) return result;
+
+  listenerDb.exec("BEGIN IMMEDIATE");
+  try {
+    for (const table of LISTENER_TABLES) {
+      if (!present.includes(table)) continue;
+      const srcCols = (serverDb.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name);
+      const dstCols = new Set(
+        (listenerDb.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name),
+      );
+      const cols = srcCols.filter((c) => dstCols.has(c));
+      const quoted = cols.map((c) => `"${c.replace(/"/g, '""')}"`).join(", ");
+      const insert = listenerDb.prepare(
+        `INSERT OR IGNORE INTO ${table} (${quoted}) VALUES (${cols.map(() => "?").join(", ")})`,
+      );
+      let n = 0;
+      for (const row of serverDb.prepare(`SELECT ${quoted} FROM ${table}`).iterate() as Iterable<Record<string, unknown>>) {
+        insert.run(...cols.map((c) => row[c] as string | number | null));
+        n += 1;
+      }
+      result.copied[table] = n;
+    }
+    listenerDb.exec("COMMIT");
+  } catch (err) {
+    try { listenerDb.exec("ROLLBACK"); } catch { /* no active txn */ }
+    throw err;
+  }
+
+  serverDb.exec("BEGIN IMMEDIATE");
+  try {
+    for (const table of present) {
+      serverDb.exec(`DROP TABLE IF EXISTS ${table}`);
+      result.dropped.push(table);
+    }
+    serverDb.exec("COMMIT");
+  } catch (err) {
+    try { serverDb.exec("ROLLBACK"); } catch { /* no active txn */ }
+    throw err;
+  }
+  return result;
 }
 
 // ─── Peer-review patch helpers (AGT-427) ────────────────────────────
@@ -800,8 +973,9 @@ export interface ServerRetentionResult {
 }
 
 /**
- * One retention pass over the server DB (AGT-2249; folds AGT-2255 and
- * AGT-2258):
+ * One retention pass (AGT-2249; folds AGT-2255 and AGT-2258). Since
+ * AGT-2878 the peer tables live in listener.db and the verdict cache in
+ * users.db, so the pass is two transactions, one per file:
  *   1. peer_review_events older than PEER_EVENT_CONTENT_TTL_SEC have their
  *      PR content keys removed from `payload` (routing fields stay).
  *   2. peer_review_events and peer_review_patches older than the event
@@ -811,17 +985,24 @@ export interface ServerRetentionResult {
  * `now` (ms) is injectable for tests.
  */
 export function sweepServerRetention(
-  db: DatabaseSync,
+  serverDb: DatabaseSync,
+  listenerDb: DatabaseSync,
   policy: ServerRetentionPolicy,
   now: number = Date.now(),
 ): ServerRetentionResult {
+  const peer = sweepPeerEventRetention(listenerDb, policy, now);
+  const verdicts = sweepVerdictRetention(serverDb, policy, now);
+  return { ...peer, verdictsDeleted: verdicts };
+}
+
+/** Steps 1–2 of sweepServerRetention, against listener.db. */
+export function sweepPeerEventRetention(
+  db: DatabaseSync,
+  policy: ServerRetentionPolicy,
+  now: number = Date.now(),
+): Omit<ServerRetentionResult, "verdictsDeleted"> {
   const nowSec = Math.floor(now / 1000);
-  const result: ServerRetentionResult = {
-    eventsScrubbed: 0,
-    eventsDeleted: 0,
-    patchesDeleted: 0,
-    verdictsDeleted: 0,
-  };
+  const result = { eventsScrubbed: 0, eventsDeleted: 0, patchesDeleted: 0 };
 
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -863,21 +1044,27 @@ export function sweepServerRetention(
       update.run(JSON.stringify(obj), row.id);
       result.eventsScrubbed += 1;
     }
-
-    if (policy.verdictRetentionDays !== null) {
-      const cutoff = nowSec - policy.verdictRetentionDays * 86400;
-      result.verdictsDeleted = (
-        db.prepare(`DELETE FROM server_verdicts WHERE created_at < ?`).run(cutoff) as {
-          changes: number;
-        }
-      ).changes;
-    }
     db.exec("COMMIT");
   } catch (err) {
     db.exec("ROLLBACK");
     throw err;
   }
   return result;
+}
+
+/** Step 3 of sweepServerRetention, against users.db. Returns rows deleted. */
+export function sweepVerdictRetention(
+  db: DatabaseSync,
+  policy: ServerRetentionPolicy,
+  now: number = Date.now(),
+): number {
+  if (policy.verdictRetentionDays === null) return 0;
+  const cutoff = Math.floor(now / 1000) - policy.verdictRetentionDays * 86400;
+  return (
+    db.prepare(`DELETE FROM server_verdicts WHERE created_at < ?`).run(cutoff) as {
+      changes: number;
+    }
+  ).changes;
 }
 
 /** Look up a cached server verdict for an identical (reviewer, diff, prompt)

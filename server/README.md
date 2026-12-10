@@ -36,6 +36,10 @@ protected branches defined in each repo's committed `.stamp/config.yml`.
   invite accept, prompts webhook, peer endpoints). Runs as the unprivileged
   `stamp-http` user with an allowlisted environment; see
   [What the HTTP listener can reach](#what-the-http-listener-can-reach)
+- `/usr/local/sbin/stamp-enroll` — the invite-redemption broker (AGT-2878).
+  The listener can't write `users.db`; it pipes each `/invite/accept`
+  request to this broker as `git` through one no-argument sudoers rule. The
+  broker takes the role from the invite alone. Not an SSH verb
 - `/usr/local/sbin/stamp-workers` — the git-user background workers (prompts
   poll and webhook-triggered refresh, trash sweep). Opens no socket
 - `/entrypoint.sh` — bootstraps the membership DB from `AUTHORIZED_KEYS` on
@@ -412,7 +416,7 @@ git clone ssh://git@localhost:2222/srv/git/myproject.git
      6h). How often the `stamp-workers` trash sweep runs; `0` disables it (rely on
      the on-demand purge instead).
    - `STAMP_PEER_EVENT_RETENTION_DAYS` — **optional** (default `30`). Peer
-     review events and patches in `users.db` older than this are deleted by
+     review events and patches in `listener.db` older than this are deleted by
      the hourly retention sweep in `stamp-workers` (AGT-2249). Independently,
      an event's PR content (title, body, changed paths, signing key and
      signature) is dropped from its row an hour after it was broadcast — it
@@ -762,7 +766,7 @@ stamp-break-glass list            # id, role, source, fingerprint, name
 `stamp-break-glass add [--role admin|owner] <pubkey-file | ->` adds each key
 that isn't enrolled (`source=manual`) and sets the role of one that is
 (default `admin`). It never removes anyone. It re-pins `users.db` to
-`root:stamp-db 0660` afterwards. The binary is `root:root 0700` in
+`git:stamp-db 0640` afterwards. The binary is `root:root 0700` in
 `/usr/local/sbin`, refuses any uid but 0, and is not an SSH verb, so it
 can't be reached as `git`.
 
@@ -773,7 +777,8 @@ What the server keeps about members and their code, and who else gets it:
 | Where | What | Kept until |
 | --- | --- | --- |
 | `/srv/git/.stamp-state/users.db` | members: SSH key (comment stripped), stamp signing key, short name, role, last seen; invites; repo grants; names freed by removed or renamed members | a member's row: `stamp users remove` / `prune-idle`. Removing a key from `AUTHORIZED_KEYS` does not remove it (boot warns) |
-| `users.db` peer tables | `stamp pr open` broadcasts (title, body, paths, URL), seat claims, cached server-side verdict prose | title/body/paths dropped after an hour; rows after 30 days (`STAMP_PEER_EVENT_RETENTION_DAYS`, `STAMP_SERVER_VERDICT_RETENTION_DAYS`) |
+| `/srv/git/.stamp-state/listener/listener.db` | `stamp pr open` broadcasts (title, body, paths, URL), seat claims | title/body/paths dropped after an hour; rows after 30 days (`STAMP_PEER_EVENT_RETENTION_DAYS`) |
+| `users.db` verdict cache | cached server-side verdict prose | 30 days (`STAMP_SERVER_VERDICT_RETENTION_DAYS`) |
 | `/srv/git/<name>.git`, `/srv/git/.trash/` | repository content | live repos: until deleted; trash: `STAMP_TRASH_TTL_DAYS` (default 30) or `--purge` |
 | container log stream | invite accepts (short name), webhook deliveries, rejected-request addresses, signing audit lines | your platform's log retention |
 | Anthropic (sub-processor) | the diff, PR title and changed paths of each server-side review | Anthropic's API retention terms |
@@ -876,6 +881,9 @@ does not enforce it.
   environment, and background jobs move to `stamp-workers` (see "What the
   HTTP listener can reach" below). `.stamp-state`, `users.db`, `/srv/git`
   and the repos get new owners and modes.
+- The listener loses write access to `users.db`; the peer-review tables move
+  to `.stamp-state/listener/listener.db` and invite tokens are stored hashed
+  (AGT-2878, see "Upgrading to this layout").
 - Every repo's hooks are re-installed without following symlinks, and
   `core.hooksPath` / `include.path` / `includeIf.*.path` are stripped from
   repo and git-user config. A key that can't be removed stops the boot
@@ -1074,9 +1082,11 @@ Railway and takes unauthenticated invite-accept and webhook traffic. So the
 listener (`stamp-http-server`) gets as little as the image can give it.
 
 **Who it runs as.** The system user `stamp-http`: no password, no login
-shell, home `/var/empty`, no sudo rule. It is not `git` and not in the `git`
-group. Its only supplementary group is `stamp-db`, which it shares with
-`git`, and which owns nothing but the membership DB directory.
+shell, home `/var/empty`. It is not `git` and not in the `git` group. Its
+only supplementary group is `stamp-db`, which it shares with `git`, and
+which gives it read access to `users.db` and read/write access to the
+listener DB. Its one sudo rule runs the enrollment broker `stamp-enroll` as
+`git`, with no arguments (see "Invite accept" below).
 
 **What environment it gets.** The entrypoint starts it from `env -i`, not
 `su -p`, so it inherits none of the container env. It receives `PATH`,
@@ -1099,8 +1109,10 @@ every platform variable stay out of its environment.
 
 | Path | Listener access |
 |---|---|
-| `/srv/git/.stamp-state/users.db` (`root:stamp-db 0660`) | read + write: invite accept, peer seats/events |
-| `/srv/git/.stamp-state/` (`root:stamp-db 3770`) | create sqlite journals; sticky, so it can't delete or rename root's files |
+| `/srv/git/.stamp-state/users.db` (`git:stamp-db 0640`) | read only: it authenticates peer requests against the users table and repo grants |
+| `/srv/git/.stamp-state/` (`root:git 3771`) | traverse only: it can't create, rename or delete anything there, so it can't plant a sqlite journal for `git` to replay |
+| `/srv/git/.stamp-state/listener/listener.db` (`root:stamp-db 0660`, dir `root:stamp-db 0750`) | read + write: peer patches, seats, events, its own rate limits. Nothing in it grants access |
+| `sudo -u git stamp-enroll` | runs the enrollment broker, no arguments; the broker decides what gets written |
 | `/srv/git/.stamp-state/review-signing-key.pem` (`root:root 0600`) | none; it can read the `.pub` |
 | `/run/stamp-http/` (its own) | writes the prompts refresh trigger |
 | `/srv/git` (`git:git 1751`) | traverse only, can't list |
@@ -1110,17 +1122,33 @@ every platform variable stay out of its environment.
 | `/proc/<pid>/environ` of sshd, hooks, workers | none (other uids) |
 | `sudo stamp-sign-approval` / `stamp-ensure-repo-key` | none; those rules are `git`'s only |
 
-What a listener compromise still gets: the webhook secret, read/write on
-the membership DB, and the ability to ask `stamp-workers` for a prompts
-refresh. DB write access means it can add or edit a user row, role
-included, so it can enroll its own key as an owner or admin and get SSH
-access as a `git`-shell user with that role's rights. The role check and
-the session gate still run on that session, but they read the row the
-attacker wrote, so they don't limit it. Treat a listener compromise as a
-membership-DB compromise: rotate the webhook secret and audit
-`stamp users list` for rows you didn't add. It no longer gets
-the GitHub token, the Anthropic key, the deploy keys, the repos, or the
-`git` user.
+**Invite accept.** `POST /invite/accept` is the one listener endpoint that
+creates a user, and the listener can't write `users.db`. It checks the
+request's shape and pipes the token, SSH key, short name and optional stamp
+key to `stamp-enroll` (`sudo -n -u git /usr/local/sbin/stamp-enroll`, one
+no-argument sudoers rule). The broker runs as `git`, refuses unknown
+fields, re-validates every field, and in one transaction checks that the
+invite exists, hasn't expired and hasn't been used. It takes the new
+user's role and inviter from the invite row only. At the public endpoint a client-sent `role` is
+dropped (the invite's role applies). A request that reaches the broker
+naming a role (`role` is its one optional extra field) must name exactly
+the invite's role, or it is refused with `invite_role_mismatch` and the
+invite stays unused. No invite grants `owner`. Invite tokens are stored as
+`sha256:` hashes, so reading `users.db` gives no token that can be redeemed.
+The client experience is unchanged: same request, same responses.
+
+What a listener compromise still gets: the webhook secret, read access to
+the membership DB (members' public keys, short names, roles, grants,
+cached review verdicts), read/write on the peer-review board, the ability
+to ask `stamp-workers` for a prompts refresh, and the broker. Through the
+broker it can enroll only what an unused invite token grants. It sees a
+token only when someone redeems one through it, and then it could swap in
+its own key for that invitee's. It cannot add, promote or edit a user row
+by itself (AGT-2878; before, it could write any row, role included). If you
+suspect a listener compromise, rotate the webhook secret, check
+`stamp users list` for invite-sourced rows you don't recognise, and revoke
+unused invites. It no longer gets the GitHub token, the Anthropic key, the
+deploy keys, the repos, or the `git` user.
 
 **The workers.** The prompts poll and webhook-triggered refresh (they need
 the prompts deploy key and the git-owned cache) and the trash sweep (it
@@ -1156,9 +1184,19 @@ there nor listed in the test as deliberately not passed, with the reason.
 The first boot of this image converts an existing volume in place; no
 operator step is needed:
 
-- `.stamp-state` becomes `root:stamp-db 3770` and `users.db` (plus any
-  leftover `-journal`/`-wal`/`-shm`) group `stamp-db`. `git` is a `stamp-db`
-  member, so SSH verbs and the key resolver keep working.
+- AGT-2878: `.stamp-state` becomes `root:git 3771`, `users.db`
+  `git:stamp-db 0640` (any leftover `-journal`/`-wal`/`-shm` `git:git 0640`),
+  and the new `.stamp-state/listener/` (`root:stamp-db 0750`) holds
+  `listener.db` (`root:stamp-db 0660`). `stamp-seed-users` moves the
+  `peer_review_patches` and `peer_review_events` tables, rows included, from
+  `users.db` to `listener.db` and drops them from `users.db`. It also
+  rewrites any pending invite token to its `sha256:` hash. All of it is
+  idempotent and logged once (`moved ... from users.db to listener.db`). In-flight
+  peer-review seats survive the move. Claim-seat and register-extra rate
+  buckets start fresh. Peer HTTP requests no longer refresh a member's
+  `last_seen_at`, so `stamp users prune-idle` counts SSH activity only.
+- (AGT-2264, earlier) `.stamp-state` was `root:stamp-db 3770` and `users.db`
+  group `stamp-db`, writable by the listener.
 - `/srv/git` becomes `1751`; every existing bare repo, `.trash` and the
   prompts cache lose their "other" bits. New and restored repos are created
   that way.
@@ -1187,7 +1225,7 @@ in-image workaround under current orchestration:
    service starts.** Each boot it `chown`s the volume root and each
    `/srv/git/<name>.git` to the git user (the volume comes up root-owned
    on platform mounts; symlinks are never followed and dot-dirs are left
-   alone), keeps `.stamp-state` at `root:stamp-db` with the review-signing
+   alone), keeps `.stamp-state` at `root:git` with the review-signing
    key `root:root 0600` (refusing to boot otherwise), generates/pins SSH
    host keys to `root:root` mode `0600` in `/srv/git/.ssh-host-keys/`,
    writes `/etc/stamp/operator.pub` as `root:root` mode `0444`, writes

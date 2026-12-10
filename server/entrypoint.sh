@@ -63,7 +63,8 @@ fi
 # listener user — may traverse /srv/git (it must reach
 # .stamp-state/users.db) but not list it. Every entry inside it is closed to
 # "other" by its own mode (repos and .trash o-rwx above, the key dirs
-# root-only / root:git, .stamp-state root:stamp-db).
+# root-only / root:git, .stamp-state root:git 3771 whose entries are closed
+# to other by their own modes — AGT-2878).
 chmod 1751 /srv/git
 
 # Refresh stamp hooks in every existing bare repo.
@@ -141,40 +142,45 @@ fi
 
 # Membership sqlite — back-end for the AuthorizedKeysCommand resolver
 # (sshd consults this on every connection; it is the only source of SSH
-# access) AND the HTTP server's invite-accept endpoint
-# (which writes new user rows). The DB lives on the persistent volume
-# so it survives container redeploys.
+# access). The DB lives on the persistent volume so it survives container
+# redeploys.
 #
-# Group (AGT-2264): stamp-db, not git. The git user AND the stamp-http
-# listener user are both members; stamp-http is deliberately NOT in the git
-# group (which reads /etc/stamp/env and the root:git key directory), so the
-# DB is shared through a group that grants nothing else. The leading setgid
-# bit (2) makes every file created in the dir — sqlite's -journal sidecar
-# included — inherit group stamp-db, so a hot journal left by a crash of
-# either writer stays readable by the other.
+# AGT-2878: the internet-facing stamp-http listener has NO write access to
+# users.db. Before, it shared a writable DB with the git user (AGT-2264), so
+# a listener compromise could write a users row with any role — owner
+# included. Now the state is split in two files:
 #
-# Directory mode: root:stamp-db 3770. The 0770 bits give the git user
-# write+create access in the directory, which sqlite needs to write
-# its `-journal` sidecar files on every transaction (without it,
-# sqlite silently demotes to read-only and every UPDATE throws
-# "attempt to write a readonly database"). The leading sticky bit (1)
-# means git can rename/delete files it owns but NOT files owned by
-# root — so any future root-owned state file in this dir is protected
-# from a git-shell-escapee, even though the dir itself is git-writable.
-# Phase 1 had 0750 here, which broke the write path; we found this
-# the first time someone tried `stamp users promote` end-to-end.
+#   $STAMP_STATE_DIR/users.db                 roles, keys, invites, grants.
+#       git:stamp-db 0640. The git user (owner) writes it; stamp-http (a
+#       stamp-db member) can only read it — it authenticates peer requests
+#       against the users table. Invite tokens are stored as sha256 hashes,
+#       so reading it yields no redeemable token.
+#   $STAMP_STATE_DIR                          root:git 3771. git creates the
+#       sqlite -journal sidecars here; stamp-http can traverse (other x) but
+#       not create, rename or delete anything, so it cannot plant a hot
+#       journal for the next writer to replay. Sticky (1): git can't
+#       delete/rename root-owned files here (the review key); setgid (2):
+#       files created here get group git.
+#   $STAMP_STATE_DIR/listener/listener.db     the peer-review board and the
+#       listener's own rate limits — nothing that grants access. Dir
+#       root:stamp-db 0750 (nobody but root can create files in it; every
+#       connection keeps its rollback journal in memory), file
+#       root:stamp-db 0660 (git and stamp-http both write it).
 #
-# File mode: root:stamp-db 0660. The HTTP server (stamp-http) needs WRITE
-# access for invite/accept (new user rows) and the peer seat endpoints;
-# the git-run SSH verbs write it too. The AuthorizedKeysCommand resolver
-# runs as git but opens the DB `readOnly: true` in code, so it can't
-# mutate state even with the write bit set.
+# /invite/accept: the listener hands the request to the enrollment broker
+# /usr/local/sbin/stamp-enroll, which runs as git through one no-argument
+# sudoers rule, re-validates it and takes the role from the invite alone
+# (src/lib/enrollment.ts). That broker is the only writer of invite-created
+# user rows.
 #
-# stamp-seed-users bootstraps the users table from AUTHORIZED_KEYS ONCE
-# (AGT-2260): only when the table is empty and no bootstrap marker is
-# recorded, it imports each key as role=admin source=env and records the
-# marker. On a server upgraded with users already present it records the
-# marker without importing. It runs every boot but never re-imports, so a
+# stamp-seed-users runs every boot, as root, before any service starts. It
+# creates both DBs, moves the peer-review tables out of users.db into
+# listener.db on the first boot of this image (idempotent), hashes any
+# plaintext invite token, and bootstraps the users table from
+# AUTHORIZED_KEYS ONCE (AGT-2260): only when the table is empty and no
+# bootstrap marker is recorded, it imports each key as role=admin
+# source=env and records the marker. On a server upgraded with users already
+# present it records the marker without importing. It never re-imports, so a
 # user removed with `stamp users remove` is not resurrected on restart.
 STAMP_STATE_DIR=/srv/git/.stamp-state
 # AGT-2238: the membership DB lives at $STAMP_STATE_DIR/users.db, full stop.
@@ -188,27 +194,65 @@ if [ -n "${STAMP_SERVER_DB_PATH:-}" ] && [ "$STAMP_SERVER_DB_PATH" != "$STAMP_ST
   exit 1
 fi
 mkdir -p "$STAMP_STATE_DIR"
-chown root:stamp-db "$STAMP_STATE_DIR"
-chmod 3770 "$STAMP_STATE_DIR"
+chown root:git "$STAMP_STATE_DIR"
+chmod 3771 "$STAMP_STATE_DIR"
+STAMP_LISTENER_DIR="$STAMP_STATE_DIR/listener"
+# .stamp-state is git-writable, so a git-shell escapee could have created
+# listener/ (or a hardlink inside it) before this boot. Only root may own
+# it; refuse rather than chown whatever is there.
+if [ -L "$STAMP_LISTENER_DIR" ]; then
+  echo "error: $STAMP_LISTENER_DIR is a symlink; refusing to boot" >&2
+  exit 1
+fi
+if [ -e "$STAMP_LISTENER_DIR" ] && [ "$(stat -c %u "$STAMP_LISTENER_DIR")" != 0 ]; then
+  echo "error: $STAMP_LISTENER_DIR exists but is not owned by root; refusing to boot (inspect it, remove it, and redeploy)" >&2
+  exit 1
+fi
+mkdir -p "$STAMP_LISTENER_DIR"
+chown root:stamp-db "$STAMP_LISTENER_DIR"
+chmod 0750 "$STAMP_LISTENER_DIR"
 # Export so child processes (stamp-bootstrap-review-key below; future
 # state-dir-aware helpers) can resolve the same location without
 # re-hardcoding the path. The DB-write code paths above use the shell
 # var directly, so no behavior change for them.
 export STAMP_STATE_DIR
-if /usr/local/sbin/stamp-seed-users; then
-  if [ -f "$STAMP_STATE_DIR/users.db" ] && [ ! -L "$STAMP_STATE_DIR/users.db" ]; then
-    chown root:stamp-db "$STAMP_STATE_DIR/users.db"
-    chmod 0660 "$STAMP_STATE_DIR/users.db"
+_seed_ok=1
+/usr/local/sbin/stamp-seed-users || _seed_ok=0
+# Pin both DB files whatever the seeder managed (never via a symlink). If the
+# seeder failed before creating listener.db, create it empty — sqlite treats
+# a zero-length file as an empty DB, and the listener creates its tables.
+# A hardlinked users.db (link count > 1) could point the chown at another
+# file on the volume — e.g. the review key — so it is left alone, loudly.
+if [ -f "$STAMP_STATE_DIR/users.db" ] && [ ! -L "$STAMP_STATE_DIR/users.db" ]; then
+  if [ "$(stat -c %h "$STAMP_STATE_DIR/users.db")" = 1 ]; then
+    chown git:stamp-db "$STAMP_STATE_DIR/users.db"
+    chmod 0640 "$STAMP_STATE_DIR/users.db"
+  else
+    echo "WARNING: $STAMP_STATE_DIR/users.db has more than one hard link; not re-pinning its owner or mode (investigate)" >&2
   fi
-  # Upgrade (AGT-2264): sidecars an earlier image left behind carry group
-  # git, which stamp-http can't open. Re-group them (never via a symlink).
-  for _side in "$STAMP_STATE_DIR/users.db-journal" "$STAMP_STATE_DIR/users.db-wal" "$STAMP_STATE_DIR/users.db-shm"; do
-    if [ -f "$_side" ] && [ ! -L "$_side" ]; then
-      chgrp stamp-db "$_side" && chmod 0660 "$_side"
-    fi
-  done
-  unset _side
-else
+fi
+# Upgrade (AGT-2264 → AGT-2878): sidecars an earlier image left behind may
+# carry group stamp-db and mode 0660. Hand them to git, closed to the
+# listener (never via a symlink).
+for _side in "$STAMP_STATE_DIR/users.db-journal" "$STAMP_STATE_DIR/users.db-wal" "$STAMP_STATE_DIR/users.db-shm"; do
+  if [ -f "$_side" ] && [ ! -L "$_side" ]; then
+    chown git:git "$_side" && chmod 0640 "$_side"
+  fi
+done
+unset _side
+_ldb="$STAMP_LISTENER_DIR/listener.db"
+if [ -L "$_ldb" ] || { [ -e "$_ldb" ] && [ "$(stat -c %h "$_ldb")" != 1 ]; }; then
+  echo "error: $_ldb is a symlink or has more than one hard link; refusing to boot" >&2
+  exit 1
+fi
+[ -e "$_ldb" ] || : > "$_ldb"
+chown root:stamp-db "$_ldb"
+chmod 0660 "$_ldb"
+# Root-created journal sidecars can't exist here (every connection uses
+# journal_mode=MEMORY); clear any stray one so no writer replays it.
+rm -f "$_ldb-journal" "$_ldb-wal" "$_ldb-shm"
+unset _ldb
+if [ "$_seed_ok" != 1 ]; then
   # Don't abort the boot: existing members in users.db keep working. There
   # is no file fallback (AuthorizedKeysFile none) — a server with an empty
   # or unreadable users.db admits nobody until an operator runs
@@ -239,9 +283,9 @@ fi
 # sudoers rule; the helper only signs a well-formed approval under its
 # own key id). The .pub sibling is root:root 0644 and git-readable —
 # stamp-review and the stamp-server-pubkey wrapper read it. Both live
-# in $STAMP_STATE_DIR, 3770 root:stamp-db, so the git user (a stamp-db
-# member) can traverse but not delete/rename the root-owned files within.
-# The stamp-http listener is also a stamp-db member: it can read the .pub
+# in $STAMP_STATE_DIR, 3771 root:git (AGT-2878), so the git user can
+# traverse but not delete/rename the root-owned files within (sticky).
+# The stamp-http listener can traverse (other x): it can read the .pub
 # but not the 0600 private key, and has no sudo rule for the helper.
 #
 # Upgrade: earlier images' boot-time `chown -R git:git /srv/git` left
@@ -252,8 +296,8 @@ if /usr/local/sbin/stamp-bootstrap-review-key; then
   # (silent on disabled-capability skip, loud banner on first
   # generation, one-line reuse note on subsequent boots).
   #
-  # AGT-2264: $STAMP_STATE_DIR is setgid stamp-db, so a key minted there
-  # inherits group stamp-db. The 0600 / 0644 modes already keep the private
+  # AGT-2264: $STAMP_STATE_DIR is setgid (group git since AGT-2878), so a key minted there
+  # inherits that group. The 0600 / 0644 modes already keep the private
   # half from the group, but pin the group back to root so the key stays
   # exactly root:root (never via a symlink).
   _rk="${REVIEW_SIGNING_KEY_PATH:-$STAMP_STATE_DIR/review-signing-key.pem}"
@@ -392,8 +436,10 @@ fi
 #
 #   - It runs as stamp-http: not git (which owns every repo and the mirror
 #     deploy keys) and not in the git group (which reads /etc/stamp/env and
-#     the root:git key directory). It reaches users.db through the stamp-db
-#     group and nothing else. It has no sudo rule.
+#     the root:git key directory). Through the stamp-db group it can READ
+#     users.db and read/write listener.db, nothing else (AGT-2878). Its one
+#     sudo rule runs the enrollment broker stamp-enroll as git, with no
+#     arguments.
 #   - It starts from `env -i` with only the variables its code reads
 #     ($STAMP_HTTP_SERVER_ENV in lib/allowlisted-env.sh). No GITHUB_BOT_TOKEN,
 #     ANTHROPIC_API_KEY, AUTHORIZED_KEYS or platform variables; the one

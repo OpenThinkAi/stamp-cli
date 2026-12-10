@@ -1,6 +1,6 @@
 /**
- * AGT-2249 (folds AGT-2255, AGT-2258): server-side retention for the
- * shared users.db — delivered peer events lose their PR content, old peer
+ * AGT-2249 (folds AGT-2255, AGT-2258): server-side retention — since
+ * AGT-2878 split across users.db (verdicts) and listener.db (peer tables) — delivered peer events lose their PR content, old peer
  * events/patches and cached server verdicts (reviewer prose) are deleted,
  * each on a configurable TTL.
  */
@@ -17,6 +17,8 @@ import {
   findCachedServerVerdict,
   findPatch,
   insertPatch,
+  listenerDbPathFor,
+  openListenerDb,
   openServerDb,
   recordServerVerdict,
   resolveRetentionDays,
@@ -53,11 +55,14 @@ function eventPayloads(db: DatabaseSync): Array<Record<string, unknown>> {
 describe("sweepServerRetention", () => {
   let dir: string;
   let db: DatabaseSync;
+  let ldb: DatabaseSync;
   beforeEach(() => {
     dir = mkdtempSync(path.join(os.tmpdir(), "stamp-retention-"));
     db = openServerDb({ path: path.join(dir, "users.db"), skipChmod: true });
+    ldb = openListenerDb({ path: listenerDbPathFor(path.join(dir, "users.db")) });
   });
   afterEach(() => {
+    ldb.close();
     db.close();
     rmSync(dir, { recursive: true, force: true });
   });
@@ -65,13 +70,13 @@ describe("sweepServerRetention", () => {
   const policy = { peerEventRetentionDays: 30, verdictRetentionDays: 30 };
 
   it("drops PR content from events older than an hour, keeps routing fields, leaves fresh events whole", () => {
-    insertPatch(db, { ...payload("p1"), pr_url: "https://github.com/acme/widget/pull/7" }, NOW - 2 * 3600_000);
-    appendEvent(db, "p1", "pr-opened", "sha256:x", payload("p1"), NOW - 2 * 3600_000);
-    appendEvent(db, "p1", "pr-opened", "sha256:x", payload("p1"), NOW - 60_000);
+    insertPatch(ldb, { ...payload("p1"), pr_url: "https://github.com/acme/widget/pull/7" }, NOW - 2 * 3600_000);
+    appendEvent(ldb, "p1", "pr-opened", "sha256:x", payload("p1"), NOW - 2 * 3600_000);
+    appendEvent(ldb, "p1", "pr-opened", "sha256:x", payload("p1"), NOW - 60_000);
 
-    const r = sweepServerRetention(db, policy, NOW);
+    const r = sweepServerRetention(db, ldb, policy, NOW);
     assert.equal(r.eventsScrubbed, 1);
-    const [old, fresh] = eventPayloads(db);
+    const [old, fresh] = eventPayloads(ldb);
     for (const k of ["title", "body", "paths_changed", "pubkey", "signature"]) {
       assert.ok(!(k in old!), `${k} must be scrubbed from a delivered event`);
     }
@@ -81,20 +86,20 @@ describe("sweepServerRetention", () => {
     assert.equal(fresh!["title"], "Add the secret plan", "an undelivered-window event keeps its content");
 
     // Idempotent: a second pass scrubs nothing new.
-    assert.equal(sweepServerRetention(db, policy, NOW).eventsScrubbed, 0);
+    assert.equal(sweepServerRetention(db, ldb, policy, NOW).eventsScrubbed, 0);
   });
 
   it("deletes events and patches past the event retention", () => {
-    insertPatch(db, payload("old"), NOW - 40 * DAY_MS);
-    appendEvent(db, "old", "pr-opened", "sha256:x", payload("old"), NOW - 40 * DAY_MS);
-    insertPatch(db, payload("new"), NOW - 1 * DAY_MS);
-    appendEvent(db, "new", "pr-opened", "sha256:x", payload("new"), NOW - 1 * DAY_MS);
+    insertPatch(ldb, payload("old"), NOW - 40 * DAY_MS);
+    appendEvent(ldb, "old", "pr-opened", "sha256:x", payload("old"), NOW - 40 * DAY_MS);
+    insertPatch(ldb, payload("new"), NOW - 1 * DAY_MS);
+    appendEvent(ldb, "new", "pr-opened", "sha256:x", payload("new"), NOW - 1 * DAY_MS);
 
-    const r = sweepServerRetention(db, policy, NOW);
+    const r = sweepServerRetention(db, ldb, policy, NOW);
     assert.equal(r.eventsDeleted, 1);
     assert.equal(r.patchesDeleted, 1);
-    assert.equal(findPatch(db, "old"), null);
-    assert.ok(findPatch(db, "new"));
+    assert.equal(findPatch(ldb, "old"), null);
+    assert.ok(findPatch(ldb, "new"));
   });
 
   it("deletes cached server verdicts (prose) past the verdict retention", () => {
@@ -107,23 +112,23 @@ describe("sweepServerRetention", () => {
       Math.floor((NOW - DAY_MS) / 1000),
     );
 
-    const r = sweepServerRetention(db, policy, NOW);
+    const r = sweepServerRetention(db, ldb, policy, NOW);
     assert.equal(r.verdictsDeleted, 1);
     assert.equal(findCachedServerVerdict(db, "security", "d-old", "p"), null);
     assert.ok(findCachedServerVerdict(db, "security", "d-new", "p"));
   });
 
   it("keeps everything when retention is disabled (null), but still scrubs delivered content", () => {
-    insertPatch(db, payload("old"), NOW - 400 * DAY_MS);
-    appendEvent(db, "old", "pr-opened", "sha256:x", payload("old"), NOW - 400 * DAY_MS);
+    insertPatch(ldb, payload("old"), NOW - 400 * DAY_MS);
+    appendEvent(ldb, "old", "pr-opened", "sha256:x", payload("old"), NOW - 400 * DAY_MS);
     recordServerVerdict(db, "security", "d", "p", "approved", "prose");
     db.prepare(`UPDATE server_verdicts SET created_at = 0`).run();
 
-    const r = sweepServerRetention(db, { peerEventRetentionDays: null, verdictRetentionDays: null }, NOW);
+    const r = sweepServerRetention(db, ldb, { peerEventRetentionDays: null, verdictRetentionDays: null }, NOW);
     assert.equal(r.eventsDeleted, 0);
     assert.equal(r.verdictsDeleted, 0);
     assert.equal(r.eventsScrubbed, 1);
-    assert.ok(findPatch(db, "old"));
+    assert.ok(findPatch(ldb, "old"));
   });
 });
 
