@@ -283,6 +283,26 @@ The env var is set but no private key file is present at the named path. Provisi
 
 The error message includes the failing git command's stderr — read it carefully before assuming a config issue.
 
+**Boot logs `WARNING: stamp-seed-users failed` after `Error: attempt to write a readonly database`, or `stamp-break-glass` fails the same way.**
+
+The host kernel has `fs.protected_regular = 2` (Railway does; check with
+`cat /proc/sys/fs/protected_regular` in the container). With it, an open
+with `O_CREAT` of an existing file in a sticky, group-writable directory is
+refused unless the caller owns the file or the directory, root included.
+`users.db` is `git:stamp-db` in the `root:git 3771` state dir, so a root
+process that opens it with sqlite's default create flag gets a read-only
+connection. Images from before this fix did that; the server opens an
+existing DB through a `?mode=rw` URL now, which uses no `O_CREAT`. Rebuild
+and redeploy the image. Until then, SSH verbs keep working (they run as
+`git`, the file's owner), but the boot seed and break-glass cannot write.
+The sysctl is not namespaced, so a container cannot change it, and Docker
+Desktop runs `0`, which is why local runs don't show the failure.
+
+A root writer that dies in the middle of a write can leave a root-owned
+`users.db-journal`, which the `git` user cannot roll back, so git-run
+writes fail until it is gone. Running `stamp-break-glass list` as root, or
+a redeploy (the boot seed), rolls it back.
+
 ### Migrating bundled prompts (Phase A → Phase B)
 
 If you're starting from a Phase A deployment whose canonical prompts live in `server/reviewers/*.md` in your fork of this repo, seeding the Phase B prompts repo is straightforward:

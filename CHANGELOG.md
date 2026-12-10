@@ -218,6 +218,21 @@ Read these before deploying this release; details are in the entries below.
   but escape sequences are now removed from it as well. See
   `docs/troubleshooting.md`.
 
+### Fixed
+
+- **Root-run membership DB writers work on hosts with
+  `fs.protected_regular = 2`** (server image rebuild required). Railway's
+  kernel refuses an `O_CREAT` open of an existing file in a sticky,
+  group-writable directory unless the caller owns the file or the
+  directory, root included. After AGT-2878 `users.db` is `git:stamp-db` in
+  the `root:git 3771` state dir, so `stamp-seed-users` (every boot) and
+  `stamp-break-glass` (lockout recovery) got a read-only connection and
+  failed with `attempt to write a readonly database`; boot logged
+  `WARNING: stamp-seed-users failed` and the peer-table move never dropped
+  the old tables. Writable opens of an existing DB now use a `file:` URL
+  with `?mode=rw`, which opens without `O_CREAT`. The next boot finishes
+  the move. See `server/README.md`, Troubleshooting.
+
 ### Security
 
 - **The HTTP listener can no longer write the membership DB** (AGT-2878;

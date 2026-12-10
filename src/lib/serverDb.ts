@@ -37,6 +37,7 @@
 import { chmodSync, existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { ensureDir } from "./paths.js";
 
 export type Role = "owner" | "admin" | "member";
@@ -112,6 +113,35 @@ export function listenerDbPathFor(serverDbPath: string): string {
   return join(dirname(serverDbPath), "listener", "listener.db");
 }
 
+/**
+ * What to hand `new DatabaseSync()` for a writable open.
+ *
+ * An existing file is opened through a `file:` URL with `?mode=rw`, which
+ * drops SQLITE_OPEN_CREATE, so sqlite opens the file without O_CREAT. That
+ * matters on hosts with `fs.protected_regular = 2` (Railway's kernel): there
+ * the kernel refuses an O_CREAT open of an existing file in a sticky,
+ * group-writable directory when the caller owns neither the file nor the
+ * directory — root included. users.db is git:stamp-db in the root:git 3771
+ * state dir, so root-run writers (stamp-seed-users at boot,
+ * stamp-break-glass) got EACCES, sqlite fell back to a read-only
+ * connection, and every write threw "attempt to write a readonly
+ * database". Without O_CREAT the open is an ordinary O_RDWR, which root's
+ * DAC override permits.
+ *
+ * A file that doesn't exist yet keeps the plain path (sqlite creates it).
+ * If the file vanishes between the check and the open, the URL open fails
+ * loudly ("unable to open database file") instead of creating a new one.
+ * `fs.protected_regular` is not namespaced, so containers on hosts where it
+ * is 0 (Docker Desktop) never hit the bug; tests/serverDb.test.ts asserts
+ * this function's shape instead.
+ */
+export function writableOpenTarget(path: string): string | URL {
+  if (!existsSync(path)) return path;
+  const url = pathToFileURL(path);
+  url.search = "?mode=rw";
+  return url;
+}
+
 export interface OpenListenerDbOpts {
   /** Override the on-disk location. */
   path?: string;
@@ -135,6 +165,10 @@ export interface OpenListenerDbOpts {
  * A connection that forgot the pragma would fail to create its journal
  * (EACCES) rather than write anywhere unexpected.
  *
+ * Writable opens of an existing file use writableOpenTarget like
+ * openServerDb. listener/ is not sticky, so fs.protected_regular never
+ * applies here; it is for consistency, so no writer opens with O_CREAT.
+ *
  * trusted_schema=OFF: the listener can write this file, so the git-run
  * side treats its schema as untrusted. Never ATTACH users.db to a
  * connection that has listener.db open (or the reverse): a trigger planted
@@ -148,7 +182,7 @@ export function openListenerDb(opts: OpenListenerDbOpts = {}): DatabaseSync {
   if (!readOnly && !existsSync(dirname(path))) {
     ensureDir(dirname(path), 0o750);
   }
-  const db = new DatabaseSync(path, { readOnly });
+  const db = new DatabaseSync(readOnly ? path : writableOpenTarget(path), { readOnly });
   db.exec("PRAGMA busy_timeout = 5000");
   db.exec("PRAGMA trusted_schema = OFF");
   if (!readOnly) {
@@ -200,7 +234,10 @@ export function openServerDb(opts: OpenServerDbOpts = {}): DatabaseSync {
     }
   }
 
-  const db = new DatabaseSync(path, { readOnly });
+  // Writable opens of an existing users.db go through a `?mode=rw` URL (no
+  // O_CREAT): see writableOpenTarget. Every writer, root-run ones included
+  // (stamp-seed-users, stamp-break-glass), comes through here.
+  const db = new DatabaseSync(readOnly ? path : writableOpenTarget(path), { readOnly });
 
   // Each SSH verb is its own process with its own connection to the same DB
   // file. busy_timeout makes a concurrent BEGIN IMMEDIATE (e.g. the AGT-420
@@ -211,6 +248,16 @@ export function openServerDb(opts: OpenServerDbOpts = {}): DatabaseSync {
 
   if (!readOnly) {
     db.exec("PRAGMA foreign_keys = ON");
+    // Rollback journal in DELETE mode (sqlite's default, pinned so a file
+    // someone switched to WAL comes back): the `-journal` sidecar exists
+    // only while a transaction is open and is unlinked at commit, so a
+    // root-run writer leaves no root-owned file behind for the git user.
+    // WAL would leave root-owned -wal/-shm files git could not write. A
+    // root writer that crashes mid-transaction does leave a root-owned hot
+    // journal git cannot roll back (git writes then fail); the next root
+    // open (the boot seed, or `stamp-break-glass list`) rolls it back, and
+    // entrypoint.sh re-owns any sidecar to git after the seed.
+    db.exec("PRAGMA journal_mode = DELETE");
     initSchema(db);
     if (!opts.skipChmod && existsSync(path)) {
       // git:stamp-db 0640 (AGT-2878; root:stamp-db 0660 before). git

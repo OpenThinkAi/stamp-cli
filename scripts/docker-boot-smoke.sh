@@ -161,6 +161,34 @@ if ! docker exec "$CONTAINER_NAME" su -s /bin/sh git -c "env -i PATH=/usr/local/
 fi
 echo "docker-boot-smoke: hook sees STAMP_FORBID_AI_ATTRIBUTION via /etc/stamp/env ✓"
 
+# Root-run writers of users.db must open it without O_CREAT. Railway's
+# kernel has fs.protected_regular = 2: an O_CREAT open of an existing file
+# in a sticky, group-writable dir (the root:git 3771 state dir) by a caller
+# that owns neither the file (git:stamp-db) nor the dir is refused, root
+# included, and sqlite then degrades to a read-only connection ("attempt to
+# write a readonly database" in stamp-seed-users / stamp-break-glass). The
+# sysctl is not namespaced, so a container can't set it, and Docker Desktop
+# runs 0, where the bug never shows. When the host does run 2, the
+# break-glass and seed steps in this script exercise the real condition.
+# Everywhere else, assert the shape of the fix: both root-run binaries
+# carry the `?mode=rw` URL open (src/lib/serverDb.ts writableOpenTarget;
+# the unit tests check the open itself), and a root write through
+# break-glass on the booted users.db succeeds.
+pr=$(docker exec "$CONTAINER_NAME" cat /proc/sys/fs/protected_regular 2>/dev/null || echo unknown)
+echo "docker-boot-smoke: host fs.protected_regular=$pr"
+for b in /usr/local/sbin/stamp-seed-users /usr/local/sbin/stamp-break-glass; do
+  if ! docker exec "$CONTAINER_NAME" grep -q 'mode=rw' "$b"; then
+    echo "error: $b does not contain the ?mode=rw users.db open; on hosts with fs.protected_regular=2 its writes fail as root." >&2
+    exit 1
+  fi
+done
+if docker logs "$CONTAINER_NAME" 2>&1 | grep -q "stamp-seed-users failed"; then
+  docker logs "$CONTAINER_NAME" 2>&1 | tail -30 >&2
+  echo "error: stamp-seed-users failed at boot." >&2
+  exit 1
+fi
+echo "docker-boot-smoke: root-run users.db writers carry the ?mode=rw open and the boot seed succeeded ✓"
+
 # AGT-2271: the sftp subsystem must be gone. A subsystem request is not
 # routed through the login shell, so with Alpine's stock `Subsystem sftp`
 # line any enrolled key got a file session as the git user — bypassing
