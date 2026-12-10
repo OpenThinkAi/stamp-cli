@@ -420,9 +420,30 @@ Revocation is **lenient**: past attestations remain valid (they reference
 the manifest snapshot as it was at attestation time); only future merges
 are blocked.
 
+**Server config & repo management (server-gated mode):**
+
+```
+stamp server config <host:port>            # write ~/.stamp/server.yml (--user, --repo-root-prefix)
+stamp server config --show | --unset       # print or remove it
+stamp server pubkey [--repo <owner>/<repo>] # mirror-push deploy key (per-repo with --repo)
+stamp server-repos list [--trash]          # live repos, or soft-deleted ones
+stamp server-repos delete <name>           # soft delete to trash; --purge hard-deletes,
+                                           #   --also-github <owner/repo> deletes the mirror
+stamp server-repos restore <name>          # bring back from trash (--from <entry>, --as <name>)
+stamp server-repos purge --older-than <Nd> # empty trash older than N days
+```
+
+**Signed reviewer manifests (persona sources):**
+
+```
+stamp manifest sign <manifest.json>        # write <manifest.json>.sig with your stamp key
+stamp manifest verify <manifest.json>      # check it (--sig <path>, --key <pem>)
+```
+
 **Maintenance:**
 
 ```
+stamp prune --older-than <duration>        # drop old review rows + failed-parse spools (--dry-run)
 stamp update                               # upgrade stamp to the latest npm release
 ```
 
