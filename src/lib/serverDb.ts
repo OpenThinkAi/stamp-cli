@@ -165,6 +165,10 @@ export interface OpenListenerDbOpts {
  * A connection that forgot the pragma would fail to create its journal
  * (EACCES) rather than write anywhere unexpected.
  *
+ * Writable opens of an existing file use writableOpenTarget like
+ * openServerDb. listener/ is not sticky, so fs.protected_regular never
+ * applies here; it is for consistency, so no writer opens with O_CREAT.
+ *
  * trusted_schema=OFF: the listener can write this file, so the git-run
  * side treats its schema as untrusted. Never ATTACH users.db to a
  * connection that has listener.db open (or the reverse): a trigger planted

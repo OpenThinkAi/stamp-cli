@@ -178,7 +178,7 @@ pr=$(docker exec "$CONTAINER_NAME" cat /proc/sys/fs/protected_regular 2>/dev/nul
 echo "docker-boot-smoke: host fs.protected_regular=$pr"
 for b in /usr/local/sbin/stamp-seed-users /usr/local/sbin/stamp-break-glass; do
   if ! docker exec "$CONTAINER_NAME" grep -q 'mode=rw' "$b"; then
-    echo "error: $b does not open users.db through a ?mode=rw URL; on hosts with fs.protected_regular=2 its writes fail as root." >&2
+    echo "error: $b does not contain the ?mode=rw users.db open; on hosts with fs.protected_regular=2 its writes fail as root." >&2
     exit 1
   fi
 done
@@ -187,7 +187,7 @@ if docker logs "$CONTAINER_NAME" 2>&1 | grep -q "stamp-seed-users failed"; then
   echo "error: stamp-seed-users failed at boot." >&2
   exit 1
 fi
-echo "docker-boot-smoke: root-run users.db writers open without O_CREAT ✓"
+echo "docker-boot-smoke: root-run users.db writers carry the ?mode=rw open and the boot seed succeeded ✓"
 
 # AGT-2271: the sftp subsystem must be gone. A subsystem request is not
 # routed through the login shell, so with Alpine's stock `Subsystem sftp`

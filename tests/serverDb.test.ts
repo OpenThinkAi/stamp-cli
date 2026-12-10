@@ -21,7 +21,7 @@
 import { strict as assert } from "node:assert";
 import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, before, after } from "node:test";
@@ -915,7 +915,7 @@ describe("writable opens without O_CREAT (fs.protected_regular)", () => {
   it("a mode=rw URL never creates the file (no SQLITE_OPEN_CREATE)", () => {
     const t = tmpDbPath();
     try {
-      const url = new URL(`file://${t.path}`);
+      const url = pathToFileURL(t.path);
       url.search = "?mode=rw";
       assert.throws(() => new DatabaseSync(url), /unable to open/);
       assert.equal(existsSync(t.path), false);
