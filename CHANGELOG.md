@@ -7,8 +7,17 @@ All notable changes to `@openthink/stamp` are documented here. Format follows
 
 ## Unreleased
 
-Headless `stamp provision` can finish, and its clone knows about the mirror
-([#86](https://github.com/OpenThinkAi/stamp-cli/issues/86)).
+---
+
+## 3.7.0 — 2026-12-09
+
+A stamp-server hardening release: members are scoped to repos with
+`stamp users grant`, the HTTP listener loses write access to the membership
+DB, every SSH session goes through a gate, and removed users stay removed.
+`stamp init` pins the verify action with a locked verifier install. Headless
+`stamp provision` can finish, and its clone knows about the mirror
+([#86](https://github.com/OpenThinkAi/stamp-cli/issues/86)). Server
+operators: read the upgrade notes first.
 
 ### Upgrade notes
 
@@ -17,12 +26,10 @@ Read these before deploying this release; details are in the entries below.
 - **Order:** follow `server/README.md`, "Upgrading the server to this
   release" (the upgrade order and the operator checklist are kept there
   only).
-- **Release step (maintainers):** downstream repos only get the hardened
-  `verify-attestation` action once `VERIFY_ACTION_REF` (and
-  `VERIFY_ACTION_VERSION`) in `src/lib/verifyWorkflow.ts` is bumped to a
-  release commit that contains the new `action.yml` and verifier lockfile.
-  Do that when cutting this release, then repos pick it up when their
-  `stamp-verify.yml` is regenerated or its `uses:` ref is bumped.
+- **Verify action pin:** `stamp init` now pins the hardened
+  `verify-attestation` action at the 3.7.0 commit (`91c329f`). Existing
+  repos pick it up when their `stamp-verify.yml` is regenerated or its
+  `uses:` ref is bumped.
 - **Server operators:** after the first boot, re-check `stamp users list`
   (removed users the old seeder re-imported are back and must be removed
   again); `AUTHORIZED_KEYS` no longer enrolls keys (use `stamp invites mint`
@@ -145,6 +152,8 @@ Read these before deploying this release; details are in the entries below.
   (AGT-2243). The capability probe keeps ssh's normal prompting, like
   every other stamp ssh call (no `BatchMode`); headless, it fails and
   leaves `repo_id` undeclared.
+- **README command list** gains the `stamp server`, `stamp server-repos`,
+  `stamp manifest` and `stamp prune` commands, checked against `--help`.
 - **Docs sweep** (AGT-2243): new troubleshooting entries for peer-listener
   skip reasons, `stamp pr open` without an enrolled stamp key, an undeclared
   `repo_id`, renaming a repo that declares `repo_id`, and a boot halted by
@@ -253,11 +262,10 @@ Read these before deploying this release; details are in the entries below.
 - **`stamp init` now writes a `stamp-verify.yml` that uses the locked
   verifier install** (AGT-2874). `VERIFY_ACTION_REF` moves from the v3.2.0
   action, which ran an unlocked `npm install -g` with install scripts
-  enabled, to main commit `0121286`, whose action installs with
-  `npm ci --ignore-scripts` from the committed lockfile. No release tag
-  contains that commit yet; move the pin to the release commit when this
-  release is cut. Existing repos pick it up when they regenerate
-  `stamp-verify.yml` or bump its `uses:` SHA.
+  enabled, to the 3.7.0 action (main commit `91c329f`), which installs
+  with `npm ci --ignore-scripts` from the committed lockfile, including
+  the AGT-2880 refresh below. Existing repos pick it up when they
+  regenerate `stamp-verify.yml` or bump its `uses:` SHA.
 - **The verifier lockfile is refreshed and watched by Dependabot**
   (AGT-2880). Transitive dependencies with published advisories (hono,
   ws, cross-spawn, @hono/node-server) move to patched versions within
