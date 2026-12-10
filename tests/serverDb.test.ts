@@ -19,7 +19,9 @@
  */
 
 import { strict as assert } from "node:assert";
-import { chmodSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, before, after } from "node:test";
@@ -45,6 +47,7 @@ import {
   upsertUserByFingerprint,
   listenerDbPathFor,
   openListenerDb,
+  writableOpenTarget,
 } from "../src/lib/serverDb.ts";
 
 function tmpDbPath(): { path: string; cleanup: () => void } {
@@ -870,6 +873,109 @@ describe("touchHeartbeat (AGT-427)", () => {
       });
       const seat = touchHeartbeat(db, "p-hb2", "SHA256:nobody");
       assert.equal(seat, null);
+      db.close();
+    } finally {
+      t.cleanup();
+    }
+  });
+});
+
+// Railway's kernel runs fs.protected_regular = 2, which refuses an O_CREAT
+// open of an existing file in a sticky group-writable dir unless the caller
+// owns the file or the dir — root included. Root-run writers of users.db
+// (stamp-seed-users, stamp-break-glass) must therefore open an existing file
+// without SQLITE_OPEN_CREATE. The sysctl is not namespaced and can't be set
+// from a test, so these assert the open shape instead.
+describe("writable opens without O_CREAT (fs.protected_regular)", () => {
+  it("writableOpenTarget returns the plain path when the file is absent", () => {
+    const t = tmpDbPath();
+    try {
+      assert.equal(writableOpenTarget(t.path), t.path);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("writableOpenTarget returns an encoded file: URL with mode=rw for an existing file", () => {
+    const t = tmpDbPath();
+    try {
+      const p = path.join(path.dirname(t.path), "we ird#name?x%20.db");
+      openServerDb({ path: p, skipChmod: true }).close();
+      const target = writableOpenTarget(p);
+      assert.ok(target instanceof URL, "expected a URL for an existing file");
+      assert.equal(target.protocol, "file:");
+      assert.equal(target.search, "?mode=rw");
+      assert.equal(target.hash, "");
+      assert.equal(fileURLToPath(target), p);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("a mode=rw URL never creates the file (no SQLITE_OPEN_CREATE)", () => {
+    const t = tmpDbPath();
+    try {
+      const url = new URL(`file://${t.path}`);
+      url.search = "?mode=rw";
+      assert.throws(() => new DatabaseSync(url), /unable to open/);
+      assert.equal(existsSync(t.path), false);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("openServerDb creates an absent DB, then writes to it again through the mode=rw path", () => {
+    const t = tmpDbPath();
+    try {
+      const p = path.join(path.dirname(t.path), "we ird#name?x%20.db");
+      const db1 = openServerDb({ path: p, skipChmod: true });
+      insertUser(db1, fixturePk(1));
+      db1.close();
+      const db2 = openServerDb({ path: p, skipChmod: true });
+      insertUser(db2, fixturePk(2));
+      db2.close();
+      // The rows landed in the named file, and nothing else was created
+      // (a mis-encoded URL would open or create a different file).
+      const ro = openServerDb({ path: p, readOnly: true });
+      assert.equal(listUsers(ro).length, 2);
+      ro.close();
+      assert.deepEqual(readdirSync(path.dirname(p)), [path.basename(p)]);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("writable users.db connections use DELETE journal mode and leave no sidecar", () => {
+    const t = tmpDbPath();
+    try {
+      openServerDb({ path: t.path, skipChmod: true }).close();
+      const db = openServerDb({ path: t.path, skipChmod: true });
+      const mode = db.prepare("PRAGMA journal_mode").get() as { journal_mode: string };
+      assert.equal(mode.journal_mode, "delete");
+      insertUser(db, fixturePk(3));
+      db.close();
+      assert.equal(existsSync(`${t.path}-journal`), false);
+      assert.equal(existsSync(`${t.path}-wal`), false);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("openListenerDb reopens an existing listener DB writable", () => {
+    const t = tmpDbPath();
+    try {
+      const lp = listenerDbPathFor(t.path);
+      openListenerDb({ path: lp }).close();
+      assert.ok(writableOpenTarget(lp) instanceof URL);
+      const db = openListenerDb({ path: lp });
+      insertPatch(db, {
+        patch_id: "p1",
+        requested_by_fp: "SHA256:author",
+        base_sha: "a".repeat(40),
+        head_sha: "b".repeat(40),
+        repo: "acme/x",
+      });
+      assert.ok(findPatch(db, "p1"));
       db.close();
     } finally {
       t.cleanup();
