@@ -38,7 +38,7 @@ RUN npm run build
 # runs to about 2028-05). The image runs sshd exposed to the internet on
 # every stamp-server deploy, so being on a supported package set matters.
 # Pinned by digest for the same reason as the builder.
-FROM alpine:3.24@sha256:a2d49ea686c2adfe3c992e47dc3b5e7fa6e6b5055609400dc2acaeb241c829f4
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 # Restricted shell: git-shell prevents authenticated SSH users from getting
 # an interactive bash. Pushers can still run git-receive-pack / git-upload-
